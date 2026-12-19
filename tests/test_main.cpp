@@ -182,6 +182,7 @@ void test_payload_and_render() {
       },
       "quotedTweet": {
         "text": "Quoted &amp; gold badge",
+        "publishedAt": "2026-12-16T10:00:00.000Z",
         "hasMedia": false,
         "author": {"username": "xnapapp", "name": "Xnap App", "verified": true, "verifiedType": "business"}
       },
@@ -192,6 +193,7 @@ void test_payload_and_render() {
     assert(tweet.text == "Hello @XnapApp #Cpp https://example.com");
     assert(tweet.author.badge == ttp::BadgeType::Blue);
     assert(tweet.quoted.has_value() && tweet.quoted->author.badge == ttp::BadgeType::Gold);
+    assert(tweet.quoted->published_at_iso == "2026-12-16T10:00:00.000Z");
 
     // Attach synthetic PNG avatar & 2 photos for offline rendering verification
     tweet.author.avatar_bytes = make_solid_png(128, 128, 29, 155, 240);

@@ -1187,6 +1187,7 @@ TweetData build_tweet_data_from_fxtwitter(
         const JsonValue* q_media = quoted_obj->get("media");
         bool q_has_media = q_media && q_media->is_object();
         q.text = decode_tweet_text(quoted_obj->get_string("text"), q_has_media);
+        q.published_at_iso = quoted_obj->get_string("created_at");
         data.quoted = std::move(q);
     }
 
@@ -1320,6 +1321,10 @@ TweetData build_tweet_data(
         q.author.avatar_url = quoted_avatar_url;
         q.author.avatar_bytes = std::move(quoted_avatar_bytes);
         q.text = decode_tweet_text(quoted_obj->get_string("text"), quoted_obj->get_bool("hasMedia", false));
+        q.published_at_iso = quoted_obj->get_string("publishedAt");
+        if (q.published_at_iso.empty()) {
+            q.published_at_iso = quoted_obj->get_string("created_at");
+        }
         data.quoted = std::move(q);
     }
 
@@ -1494,6 +1499,7 @@ TweetData parse_syndication_node(
         qt.author.avatar_url = q_avatar_url;
         qt.author.avatar_bytes = std::move(qav_bytes);
         qt.text = extract_syndication_display_text(*q_obj, false);
+        qt.published_at_iso = q_obj->get_string("created_at");
         t.quoted = std::move(qt);
     }
 

@@ -90,6 +90,7 @@ struct TweetMetrics {
 struct QuotedTweet {
     TweetAuthor author;
     std::string text;
+    std::string published_at_iso;
 };
 
 struct TweetTranslation {

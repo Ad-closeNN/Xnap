@@ -987,7 +987,8 @@ MeasuredQuote measure_quote_block(
     const FontConfig& fc,
     const std::optional<QuotedTweet>& quoted,
     const DecodedImage& predecoded_avatar,
-    float box_width
+    float box_width,
+    const RenderOptions& options
 ) {
     MeasuredQuote mq;
     if (!quoted.has_value()) return mq;
@@ -1000,8 +1001,24 @@ MeasuredQuote measure_quote_block(
     auto fmt_qhandle = make_text_format(dw_factory, fc, 16.8f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
     auto fmt_qtext = make_text_format(dw_factory, fc, 17.92f, DWRITE_FONT_WEIGHT_NORMAL);
 
-    mq.lay_name = make_layout(dw_factory, utf8_to_utf16(q.author.display_name), fmt_qname.Get(), q_inner_w * 0.65f);
-    mq.lay_handle = make_layout(dw_factory, utf8_to_utf16("@" + q.author.username), fmt_qhandle.Get(), q_inner_w * 0.5f);
+    float qbadge_res = (q.author.badge != BadgeType::None) ? (kQuoteBadgeSize + 5.6f) : 0.0f;
+    mq.lay_name = make_layout(dw_factory, utf8_to_utf16(q.author.display_name), fmt_qname.Get(), q_inner_w * 0.55f);
+
+    std::string q_meta = "@" + q.author.username;
+    if (options.show_date && !q.published_at_iso.empty()) {
+        std::string qsd = options.chinese_ui
+            ? format_short_date_zh(q.published_at_iso, options.use_utc)
+            : format_short_date(q.published_at_iso, options.use_utc);
+        if (!qsd.empty()) q_meta += " · " + qsd;
+    }
+    float q_meta_avail = std::max(40.0f, q_inner_w - kQuoteAvatarSize - 5.6f - mq.lay_name.width - 5.6f - qbadge_res);
+    mq.lay_handle = make_layout(dw_factory, utf8_to_utf16(q_meta), fmt_qhandle.Get(), q_meta_avail);
+    if (mq.lay_handle.layout) {
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ellipsis;
+        dw_factory->CreateEllipsisTrimmingSign(fmt_qhandle.Get(), &ellipsis);
+        mq.lay_handle.layout->SetTrimming(&trim, ellipsis.Get());
+    }
     mq.byline_h = std::max({kQuoteAvatarSize, mq.lay_name.height, mq.lay_handle.height});
 
     float q_text_h = 0.0f;
@@ -1193,7 +1210,7 @@ RenderedBitmap render_prepared(
                 mp.media_h = measure_media_grid_height(pa.media, parent_col_w);
                 right_h += (right_h > 0.0f ? kParentBodyGap : 0.0f) + mp.media_h;
             }
-            mp.quote = measure_quote_block(dw_factory, fc, p.quoted, pa.quote_avatar, parent_col_w);
+            mp.quote = measure_quote_block(dw_factory, fc, p.quoted, pa.quote_avatar, parent_col_w, options);
             if (mp.quote.present) {
                 right_h += (right_h > 0.0f ? kParentBodyGap : 0.0f) + mp.quote.total_h;
             }
@@ -1317,7 +1334,7 @@ RenderedBitmap render_prepared(
     float media_total_h = measure_media_grid_height(media_decs, kContentWidth);
 
     // Quoted tweet layout
-    MeasuredQuote main_quote = measure_quote_block(dw_factory, fc, tweet.quoted, assets.main.quote_avatar, kContentWidth);
+    MeasuredQuote main_quote = measure_quote_block(dw_factory, fc, tweet.quoted, assets.main.quote_avatar, kContentWidth, options);
     bool has_quote = main_quote.present;
     float quote_total_h = main_quote.total_h;
 
