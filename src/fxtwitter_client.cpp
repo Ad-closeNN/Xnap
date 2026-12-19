@@ -1176,9 +1176,15 @@ TweetData build_tweet_data_from_fxtwitter(
 
     if (quoted_obj && quoted_obj->is_object()) {
         QuotedTweet q;
+        q.tweet_id = quoted_obj->get_string("id");
+        q.lang = to_lower_ascii(trim_ascii_ws(quoted_obj->get_string("lang")));
         std::string qu = clean_username(quoted_author_obj ? quoted_author_obj->get_string("screen_name") : "", "x");
         std::string qd = trim_ascii_ws(quoted_author_obj ? quoted_author_obj->get_string("name") : "");
         if (qd.empty()) qd = qu;
+        q.tweet_url = quoted_obj->get_string("url");
+        if (q.tweet_url.empty() && !q.tweet_id.empty()) {
+            q.tweet_url = "https://x.com/" + qu + "/status/" + q.tweet_id;
+        }
         q.author.username = qu;
         q.author.display_name = qd;
         q.author.badge = parse_fx_badge(quoted_author_obj);
@@ -1188,6 +1194,7 @@ TweetData build_tweet_data_from_fxtwitter(
         bool q_has_media = q_media && q_media->is_object();
         q.text = decode_tweet_text(quoted_obj->get_string("text"), q_has_media);
         q.published_at_iso = quoted_obj->get_string("created_at");
+        q.translation = parse_fxtwitter_translation(quoted_obj, q_has_media);
         data.quoted = std::move(q);
     }
 
@@ -1420,6 +1427,7 @@ TweetData parse_syndication_node(
 
     t.tweet_url = "https://x.com/" + uname + "/status/" + t.tweet_id;
     t.published_at_iso = node.get_string("created_at");
+    t.lang = to_lower_ascii(trim_ascii_ws(node.get_string("lang")));
     t.author.username = uname;
     t.author.display_name = dname;
 
@@ -1489,9 +1497,14 @@ TweetData parse_syndication_node(
 
     if (q_obj && q_obj->is_object()) {
         QuotedTweet qt;
+        qt.tweet_id = q_obj->get_string("id_str");
+        qt.lang = to_lower_ascii(trim_ascii_ws(q_obj->get_string("lang")));
         std::string qu = clean_username(q_user ? q_user->get_string("screen_name") : "", "x");
         std::string qd = trim_ascii_ws(q_user ? q_user->get_string("name") : "");
         if (qd.empty()) qd = qu;
+        if (!qt.tweet_id.empty()) {
+            qt.tweet_url = "https://x.com/" + qu + "/status/" + qt.tweet_id;
+        }
         qt.author.username = qu;
         qt.author.display_name = qd;
         bool qv = q_user && (q_user->get_bool("is_blue_verified", false) || q_user->get_bool("verified", false));

@@ -516,6 +516,20 @@ void test_fxtwitter_build_tweet_data() {
     auto anon_chain_png = ttp::render_tweet_to_png(chain_td, anon_opts);
     assert(!anon_chain_png.empty());
 
+    ttp::TweetData chain_tr = td;
+    chain_tr.lang = "zh";
+    chain_tr.text = "中文回复";
+    ttp::TweetData parent_tr = parent_td;
+    parent_tr.lang = "it";
+    parent_tr.text = "Ma cosa";
+    parent_tr.translation = ttp::TweetTranslation{"怎么回事", "it", "zh", "grok"};
+    if (parent_tr.quoted.has_value()) {
+        parent_tr.quoted->translation = ttp::TweetTranslation{"引用译文", "en", "zh", "grok"};
+    }
+    chain_tr.parent_chain.push_back(parent_tr);
+    auto chain_tr_png = ttp::render_tweet_to_png(chain_tr, ttp::RenderOptions{});
+    assert(!chain_tr_png.empty());
+
     // Verify embedded COLRv1 Twemoji WOFF2 + WOFF2 file import + actual colored pixel output
     assert(ttp::embedded_emoji_font_bytes() != nullptr);
     assert(ttp::embedded_emoji_font_size() > 100000 && ttp::embedded_emoji_font_size() < 2u * 1024u * 1024u);

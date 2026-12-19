@@ -87,17 +87,21 @@ struct TweetMetrics {
     int64_t views = 0;
 };
 
-struct QuotedTweet {
-    TweetAuthor author;
-    std::string text;
-    std::string published_at_iso;
-};
-
 struct TweetTranslation {
     std::string text;
     std::string source_lang;
     std::string target_lang;
     std::string provider;
+};
+
+struct QuotedTweet {
+    std::string tweet_id;
+    std::string tweet_url;
+    std::string lang;
+    TweetAuthor author;
+    std::string text;
+    std::string published_at_iso;
+    std::optional<TweetTranslation> translation;
 };
 
 struct TweetData {

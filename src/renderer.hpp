@@ -44,7 +44,7 @@ public:
     RenderSession& operator=(const RenderSession&) = delete;
 
     void prepare(const TweetData& tweet);
-    void set_translation(const std::optional<TweetTranslation>& translation);
+    void set_translations_from(const TweetData& tweet);
     void clear();
     bool has_tweet() const;
 

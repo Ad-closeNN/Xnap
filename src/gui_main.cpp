@@ -23,10 +23,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -110,8 +113,8 @@ struct FetchResultMsg {
 
 struct TranslateResultMsg {
     uint64_t request_id = 0;
-    std::string tweet_key;
-    std::optional<ttp::TweetTranslation> translation;
+    std::string root_key;
+    std::unordered_map<std::string, ttp::TweetTranslation> translations;
     std::string error;
 };
 
@@ -236,8 +239,8 @@ struct AppState {
     bool preview_rebuild_pending = false;
     bool was_minimized = false;
     bool showing_translation = false;
-    std::string cached_translation_tweet_key;
-    std::optional<ttp::TweetTranslation> cached_translation;
+    std::string cached_translation_root_key;
+    std::unordered_map<std::string, ttp::TweetTranslation> cached_translations_by_id;
     uint64_t next_request_id = 1;
     uint64_t active_request_id = 0;
     uint64_t active_translate_request_id = 0;
@@ -898,23 +901,121 @@ std::string tweet_cache_key(const ttp::TweetData& t) {
     return "txt:" + t.text;
 }
 
-std::wstring format_translation_lang_suffix(const ttp::TweetTranslation& tr) {
-    if (!tr.source_lang.empty() && !tr.target_lang.empty()) {
-        return L"（" + ttp::utf8_to_utf16(tr.source_lang) + L" → " +
-               ttp::utf8_to_utf16(tr.target_lang) + L"）";
-    }
-    return L"";
+std::string quoted_cache_key(const ttp::QuotedTweet& q) {
+    if (!q.tweet_id.empty() && q.tweet_id != "post") return "id:" + q.tweet_id;
+    if (!q.tweet_url.empty()) return "url:" + q.tweet_url;
+    return "qtxt:" + q.text;
 }
 
-void apply_translation_state(
-    AppState* app,
-    const std::optional<ttp::TweetTranslation>& tr,
-    bool show_translation
+bool is_zh_or_non_linguistic_lang(const std::string& raw_lang) {
+    std::string lang;
+    for (char c : raw_lang) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            lang.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    return lang == "zh" || lang == "zh-cn" || lang == "zh-tw" ||
+           lang == "zh-hans" || lang == "zh-hant" ||
+           lang == "zxx" || lang == "qme" || lang == "qam" || lang == "art";
+}
+
+bool has_translatable_words(const std::string& text) {
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (std::isspace(c)) {
+            ++i;
+            continue;
+        }
+        if (c == '@') {
+            while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+            continue;
+        }
+        if (text.compare(i, 7, "http://") == 0 || text.compare(i, 8, "https://") == 0) {
+            while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+            continue;
+        }
+        if (std::isalpha(c) || c >= 0xC0) return true;
+        ++i;
+    }
+    return false;
+}
+
+bool needs_zh_translation(const std::string& lang, const std::string& text) {
+    return !is_zh_or_non_linguistic_lang(lang) && has_translatable_words(text);
+}
+
+void clear_all_translations(ttp::TweetData& t) {
+    t.translation.reset();
+    if (t.quoted.has_value()) t.quoted->translation.reset();
+    for (auto& p : t.parent_chain) {
+        p.translation.reset();
+        if (p.quoted.has_value()) p.quoted->translation.reset();
+    }
+}
+
+size_t apply_cached_translations_to_tweet(
+    ttp::TweetData& t,
+    const std::unordered_map<std::string, ttp::TweetTranslation>& cache,
+    bool show_replies
 ) {
+    size_t applied = 0;
+    auto lookup = [&](const std::string& key, std::optional<ttp::TweetTranslation>& dst) {
+        auto it = cache.find(key);
+        if (it != cache.end() && !it->second.text.empty()) {
+            dst = it->second;
+            ++applied;
+        } else {
+            dst.reset();
+        }
+    };
+    lookup(tweet_cache_key(t), t.translation);
+    if (t.quoted.has_value()) {
+        lookup(quoted_cache_key(*t.quoted), t.quoted->translation);
+    }
+    if (show_replies) {
+        for (auto& p : t.parent_chain) {
+            lookup(tweet_cache_key(p), p.translation);
+            if (p.quoted.has_value()) {
+                lookup(quoted_cache_key(*p.quoted), p.quoted->translation);
+            }
+        }
+    }
+    return applied;
+}
+
+void record_existing_translations(
+    const ttp::TweetData& t,
+    std::unordered_map<std::string, ttp::TweetTranslation>& cache
+) {
+    if (t.translation.has_value() && !t.translation->text.empty()) {
+        cache[tweet_cache_key(t)] = *t.translation;
+    }
+    if (t.quoted.has_value() && t.quoted->translation.has_value() && !t.quoted->translation->text.empty()) {
+        cache[quoted_cache_key(*t.quoted)] = *t.quoted->translation;
+    }
+    for (const auto& p : t.parent_chain) {
+        if (p.translation.has_value() && !p.translation->text.empty()) {
+            cache[tweet_cache_key(p)] = *p.translation;
+        }
+        if (p.quoted.has_value() && p.quoted->translation.has_value() && !p.quoted->translation->text.empty()) {
+            cache[quoted_cache_key(*p.quoted)] = *p.quoted->translation;
+        }
+    }
+}
+
+void apply_translation_view(AppState* app, bool show_translation) {
     if (!app || !app->tweet.has_value()) return;
-    app->showing_translation = show_translation && tr.has_value() && !tr->text.empty();
-    app->tweet->translation = app->showing_translation ? tr : std::nullopt;
-    app->render_session.set_translation(app->tweet->translation);
+    if (show_translation) {
+        size_t cnt = apply_cached_translations_to_tweet(
+            *app->tweet, app->cached_translations_by_id, app->options.show_replies
+        );
+        app->showing_translation = (cnt > 0);
+    } else {
+        clear_all_translations(*app->tweet);
+        app->showing_translation = false;
+    }
+    app->render_session.set_translations_from(*app->tweet);
     sync_controls_ui(app);
     rebuild_preview(app);
 }
@@ -923,46 +1024,96 @@ void toggle_or_fetch_translation(AppState* app) {
     if (!app || !app->tweet.has_value() || app->is_fetching || app->is_translating) return;
 
     if (app->showing_translation) {
-        apply_translation_state(app, std::nullopt, false);
+        apply_translation_view(app, false);
         set_status(app, L"已还原原文（译文已缓存，再次点击可直接切换）", kRgbSuccess);
         return;
     }
 
-    std::string key = tweet_cache_key(*app->tweet);
-    if (app->cached_translation.has_value() && !app->cached_translation->text.empty() &&
-        app->cached_translation_tweet_key == key) {
-        apply_translation_state(app, app->cached_translation, true);
-        set_status(app, L"已切换中文译文" + format_translation_lang_suffix(*app->cached_translation) +
-                   L"（已命中缓存）", kRgbSuccess);
+    struct TranslateTargetJob {
+        std::string cache_key;
+        std::string fetch_target;
+        std::string api_url;
+        bool strip_tco = false;
+    };
+    std::vector<TranslateTargetJob> pending_jobs;
+    std::unordered_set<std::string> seen_keys;
+    bool any_translatable = false;
+    size_t cache_hits = 0;
+
+    auto consider = [&](const std::string& key, const std::string& lang, const std::string& text,
+                        const std::string& user, const std::string& url, const std::string& id, bool strip_tco) {
+        if (!needs_zh_translation(lang, text)) return;
+        std::string target = !url.empty() ? url : id;
+        if (target.empty()) return;
+        any_translatable = true;
+        if (!seen_keys.insert(key).second) return;
+        if (auto it = app->cached_translations_by_id.find(key);
+            it != app->cached_translations_by_id.end() && !it->second.text.empty()) {
+            ++cache_hits;
+            return;
+        }
+        pending_jobs.push_back({
+            key, target, ttp::build_fxtwitter_status_url(user, url, id, "zh"), strip_tco
+        });
+    };
+
+    const auto& tw = *app->tweet;
+    bool show_chain = app->options.show_replies && !tw.parent_chain.empty();
+    consider(tweet_cache_key(tw), tw.lang,
+             (show_chain && !tw.reply_text.empty()) ? tw.reply_text : tw.text,
+             tw.author.username, tw.tweet_url, tw.tweet_id, !tw.media.empty());
+    if (tw.quoted.has_value()) {
+        const auto& q = *tw.quoted;
+        consider(quoted_cache_key(q), q.lang, q.text, q.author.username, q.tweet_url, q.tweet_id, false);
+    }
+    if (show_chain) {
+        for (const auto& p : tw.parent_chain) {
+            consider(tweet_cache_key(p), p.lang,
+                     !p.reply_text.empty() ? p.reply_text : p.text,
+                     p.author.username, p.tweet_url, p.tweet_id, !p.media.empty());
+            if (p.quoted.has_value()) {
+                const auto& pq = *p.quoted;
+                consider(quoted_cache_key(pq), pq.lang, pq.text, pq.author.username, pq.tweet_url, pq.tweet_id, false);
+            }
+        }
+    }
+
+    if (!any_translatable) {
+        set_status(app, L"当前推文及上下文均为中文，无需翻译", kRgbTextMuted);
         return;
     }
 
-    std::string target = !app->tweet->tweet_url.empty() ? app->tweet->tweet_url : app->tweet->tweet_id;
-    if (target.empty()) {
-        set_status(app, L"当前推文缺少链接信息，无法请求翻译", kRgbError);
+    if (pending_jobs.empty()) {
+        apply_translation_view(app, true);
+        if (app->showing_translation) {
+            set_status(app, L"已切换中文译文（已命中缓存）", kRgbSuccess);
+        } else {
+            set_status(app, L"未获取到中文译文，可稍后再试", kRgbError);
+        }
         return;
     }
-
-    std::string api_url = ttp::build_fxtwitter_status_url(
-        app->tweet->author.username, app->tweet->tweet_url, app->tweet->tweet_id, "zh"
-    );
-    bool strip_tco = !app->tweet->media.empty();
 
     app->is_translating = true;
     uint64_t req_id = app->next_request_id++;
     app->active_translate_request_id = req_id;
+    std::string root_key = tweet_cache_key(tw);
     sync_controls_ui(app);
-    std::wstring status_msg = L"正在请求中文译文...";
-    if (!api_url.empty()) {
-        status_msg += L" " + ttp::utf8_to_utf16(api_url);
+
+    std::wstring status_msg = L"正在请求中文译文";
+    if (pending_jobs.size() > 1) {
+        status_msg += L"（共 " + std::to_wstring(pending_jobs.size()) + L" 条）";
+    }
+    status_msg += L"...";
+    if (!pending_jobs.front().api_url.empty()) {
+        status_msg += L" " + ttp::utf8_to_utf16(pending_jobs.front().api_url);
     }
     set_status(app, status_msg);
 
     HWND hwnd = app->main_hwnd;
-    std::thread([hwnd, req_id, key, target, strip_tco]() {
+    std::thread([hwnd, req_id, root_key, jobs = std::move(pending_jobs)]() {
         auto* msg = new TranslateResultMsg();
         msg->request_id = req_id;
-        msg->tweet_key = key;
+        msg->root_key = root_key;
         try {
             auto status_cb = [hwnd, req_id](const std::string& utf8_status) {
                 auto* ws = new std::wstring(ttp::utf8_to_utf16(utf8_status));
@@ -971,8 +1122,35 @@ void toggle_or_fetch_translation(AppState* app) {
                     delete ws;
                 }
             };
-            msg->translation = ttp::fetch_tweet_translation(target, "zh", strip_tco, status_cb);
-            PostMessageW(hwnd, WM_APP_TRANSLATE_OK, 0, reinterpret_cast<LPARAM>(msg));
+
+            std::vector<std::future<std::optional<ttp::TweetTranslation>>> futs;
+            futs.reserve(jobs.size());
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                const auto& j = jobs[i];
+                auto cb = (i == 0) ? status_cb : ttp::FetchStatusCallback{};
+                futs.push_back(std::async(std::launch::async, [j, cb]() {
+                    return ttp::fetch_tweet_translation(j.fetch_target, "zh", j.strip_tco, cb);
+                }));
+            }
+
+            std::string first_err;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                try {
+                    auto tr = futs[i].get();
+                    if (tr.has_value() && !tr->text.empty()) {
+                        msg->translations[jobs[i].cache_key] = std::move(*tr);
+                    }
+                } catch (const std::exception& ex) {
+                    if (first_err.empty()) first_err = ex.what();
+                }
+            }
+
+            if (msg->translations.empty() && !first_err.empty()) {
+                msg->error = first_err;
+                PostMessageW(hwnd, WM_APP_TRANSLATE_ERR, 0, reinterpret_cast<LPARAM>(msg));
+            } else {
+                PostMessageW(hwnd, WM_APP_TRANSLATE_OK, 0, reinterpret_cast<LPARAM>(msg));
+            }
         } catch (const std::exception& ex) {
             msg->error = ex.what();
             PostMessageW(hwnd, WM_APP_TRANSLATE_ERR, 0, reinterpret_cast<LPARAM>(msg));
@@ -2707,11 +2885,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     app->tweet = ttp::build_tweet_data(ttp::JsonValue::parse(raw), false);
                     app->render_session.prepare(*app->tweet);
-                    if (app->tweet->translation.has_value() && !app->tweet->translation->text.empty()) {
-                        app->cached_translation_tweet_key = tweet_cache_key(*app->tweet);
-                        app->cached_translation = app->tweet->translation;
-                        app->showing_translation = true;
-                    }
+                    app->cached_translation_root_key = tweet_cache_key(*app->tweet);
+                    app->cached_translations_by_id.clear();
+                    record_existing_translations(*app->tweet, app->cached_translations_by_id);
+                    app->showing_translation = !app->cached_translations_by_id.empty();
                     if (!app->tweet->tweet_url.empty()) {
                         SetWindowTextW(app->url_edit, ttp::utf8_to_utf16(app->tweet->tweet_url).c_str());
                     }
@@ -2920,7 +3097,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 case IDC_SCALE_4: app->options.scale = 4; scale_only = true; break;
                 case IDC_CHK_METRICS: app->options.show_metrics = !app->options.show_metrics; break;
                 case IDC_CHK_DATE: app->options.show_date = !app->options.show_date; break;
-                case IDC_CHK_REPLIES: app->options.show_replies = !app->options.show_replies; break;
+                case IDC_CHK_REPLIES:
+                    app->options.show_replies = !app->options.show_replies;
+                    if (app->showing_translation && app->tweet.has_value()) {
+                        size_t cnt = apply_cached_translations_to_tweet(
+                            *app->tweet, app->cached_translations_by_id, app->options.show_replies
+                        );
+                        app->showing_translation = (cnt > 0);
+                        app->render_session.set_translations_from(*app->tweet);
+                    }
+                    break;
                 case IDC_CHK_AUTHOR: app->options.show_author = !app->options.show_author; break;
                 case IDC_CHK_SMOOTH_SCROLL:
                     app->smooth_scroll = !app->smooth_scroll;
@@ -3004,9 +3190,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 app->tweet = std::move(msg_ptr->tweet);
                 std::string new_key = tweet_cache_key(*app->tweet);
                 app->showing_translation = false;
-                if (new_key != app->cached_translation_tweet_key) {
-                    app->cached_translation_tweet_key.clear();
-                    app->cached_translation.reset();
+                if (new_key != app->cached_translation_root_key) {
+                    app->cached_translation_root_key = new_key;
+                    app->cached_translations_by_id.clear();
                 }
                 app->render_session.prepare(*app->tweet);
                 reset_preview_view(app);
@@ -3035,20 +3221,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (msg_ptr->request_id == app->active_translate_request_id) {
                 app->is_translating = false;
                 bool same_tweet = app->tweet.has_value() &&
-                                  (tweet_cache_key(*app->tweet) == msg_ptr->tweet_key);
-                if (same_tweet && msg_ptr->translation.has_value() && !msg_ptr->translation->text.empty()) {
-                    app->cached_translation_tweet_key = msg_ptr->tweet_key;
-                    app->cached_translation = msg_ptr->translation;
-                    apply_translation_state(app, app->cached_translation, true);
-                    set_status(app, L"已获取中文译文" + format_translation_lang_suffix(*app->cached_translation) +
-                               L"（已缓存）", kRgbSuccess);
-                } else {
-                    sync_controls_ui(app);
-                    if (same_tweet && app->tweet->lang == "zh") {
-                        set_status(app, L"该推文已是中文，无需翻译", kRgbTextMuted);
+                                  (tweet_cache_key(*app->tweet) == msg_ptr->root_key);
+                if (same_tweet) {
+                    app->cached_translation_root_key = msg_ptr->root_key;
+                    for (auto& kv : msg_ptr->translations) {
+                        app->cached_translations_by_id[kv.first] = std::move(kv.second);
+                    }
+                    apply_translation_view(app, true);
+                    if (app->showing_translation) {
+                        set_status(app, L"已获取中文译文（已缓存）", kRgbSuccess);
                     } else {
                         set_status(app, L"未获取到中文译文，可稍后再试", kRgbError);
                     }
+                } else {
+                    sync_controls_ui(app);
                 }
             }
             return 0;

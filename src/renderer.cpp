@@ -972,12 +972,115 @@ void draw_media_grid(
     );
 }
 
+struct MeasuredTranslationAttr {
+    bool present = false;
+    bool is_google = false;
+    float icon_size = 20.0f;
+    float icon_gap = 5.0f;
+    float height = 0.0f;
+    std::wstring wide_text;
+    MeasuredLayout layout;
+};
+
+MeasuredTranslationAttr measure_translation_attr(
+    IDWriteFactory* dw_factory,
+    IDWriteTextFormat* fmt,
+    const std::optional<TweetTranslation>& translation,
+    float max_width,
+    float icon_size,
+    float icon_gap,
+    const RenderOptions& options
+) {
+    MeasuredTranslationAttr out;
+    if (!translation.has_value() || translation->text.empty() || !dw_factory || !fmt) return out;
+    out.present = true;
+    out.icon_size = icon_size;
+    out.icon_gap = icon_gap;
+
+    const auto& tr = *translation;
+    std::string prov;
+    for (char c : tr.provider) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            prov.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    out.is_google = (prov == "google");
+    std::string src_name = lang_display_name(tr.source_lang, options.chinese_ui);
+    std::string hdr;
+    if (out.is_google) {
+        if (options.chinese_ui) {
+            hdr = src_name.empty()
+                ? "\xE7\x94\xB1 Google \xE7\xBF\xBB\xE8\xAF\x91"
+                : ("\xE7\x94\xB1 Google \xE7\xBF\xBB\xE8\xAF\x91\xE8\x87\xAA " + src_name);
+        } else {
+            hdr = src_name.empty()
+                ? "Translated by Google"
+                : ("Translated from " + src_name + " by Google");
+        }
+    } else {
+        if (options.chinese_ui) {
+            hdr = src_name.empty()
+                ? "\xE7\x94\xB1 Grok \xE7\xBF\xBB\xE8\xAF\x91"
+                : ("\xE7\xBF\xBB\xE8\xAF\x91\xE8\x87\xAA " + src_name);
+        } else {
+            hdr = src_name.empty()
+                ? "Translated by Grok"
+                : ("Translated from " + src_name + " by Grok");
+        }
+    }
+    out.wide_text = utf8_to_utf16(hdr);
+    float attr_max_w = out.is_google ? max_width : std::max(40.0f, max_width - icon_size - icon_gap);
+    out.layout = make_layout(dw_factory, out.wide_text, fmt, attr_max_w);
+    out.height = std::max(out.layout.height, out.is_google ? 0.0f : icon_size);
+    return out;
+}
+
+void draw_translation_attr(
+    ID2D1DeviceContext* dc,
+    ID2D1Factory1* d2d_factory,
+    const MeasuredTranslationAttr& attr,
+    ID2D1SolidColorBrush* br_muted,
+    ID2D1SolidColorBrush* br_blue,
+    float x,
+    float y
+) {
+    if (!attr.present || !attr.layout.layout || !dc) return;
+    if (attr.is_google) {
+        size_t g_pos = attr.wide_text.find(L"Google");
+        if (g_pos != std::wstring::npos) {
+            ComPtr<ID2D1SolidColorBrush> br_gb, br_gr, br_gy, br_gg;
+            dc->CreateSolidColorBrush(to_d2d(rgba(0x42, 0x85, 0xF4)), &br_gb);
+            dc->CreateSolidColorBrush(to_d2d(rgba(0xEA, 0x43, 0x35)), &br_gr);
+            dc->CreateSolidColorBrush(to_d2d(rgba(0xFB, 0xBC, 0x05)), &br_gy);
+            dc->CreateSolidColorBrush(to_d2d(rgba(0x34, 0xA8, 0x53)), &br_gg);
+            attr.layout.layout->SetDrawingEffect(br_gb.Get(), {static_cast<UINT32>(g_pos + 0), 1});
+            attr.layout.layout->SetDrawingEffect(br_gr.Get(), {static_cast<UINT32>(g_pos + 1), 1});
+            attr.layout.layout->SetDrawingEffect(br_gy.Get(), {static_cast<UINT32>(g_pos + 2), 1});
+            attr.layout.layout->SetDrawingEffect(br_gb.Get(), {static_cast<UINT32>(g_pos + 3), 1});
+            attr.layout.layout->SetDrawingEffect(br_gg.Get(), {static_cast<UINT32>(g_pos + 4), 1});
+            attr.layout.layout->SetDrawingEffect(br_gr.Get(), {static_cast<UINT32>(g_pos + 5), 1});
+            attr.layout.layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, {static_cast<UINT32>(g_pos), 6});
+        }
+        dc->DrawTextLayout({x, y + (attr.height - attr.layout.height) * 0.5f},
+                           attr.layout.layout.Get(), br_blue,
+                           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    } else {
+        draw_grok_icon(dc, d2d_factory, br_muted,
+                       x, y + (attr.height - attr.icon_size) * 0.5f, attr.icon_size);
+        dc->DrawTextLayout({x + attr.icon_size + attr.icon_gap,
+                            y + (attr.height - attr.layout.height) * 0.5f},
+                           attr.layout.layout.Get(), br_muted,
+                           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+}
+
 struct MeasuredQuote {
     bool present = false;
     float total_h = 0.0f;
     float byline_h = kQuoteAvatarSize;
     MeasuredLayout lay_name;
     MeasuredLayout lay_handle;
+    MeasuredTranslationAttr trans_attr;
     MeasuredLayout lay_text;
     DecodedImage avatar_dec;
 };
@@ -1021,12 +1124,19 @@ MeasuredQuote measure_quote_block(
     }
     mq.byline_h = std::max({kQuoteAvatarSize, mq.lay_name.height, mq.lay_handle.height});
 
-    float q_text_h = 0.0f;
-    if (!q.text.empty()) {
-        mq.lay_text = make_layout(dw_factory, utf8_to_utf16(q.text), fmt_qtext.Get(), q_inner_w);
-        q_text_h = kQuoteGap + mq.lay_text.height;
+    mq.trans_attr = measure_translation_attr(dw_factory, fmt_qhandle.Get(), q.translation, q_inner_w, 18.0f, 4.5f, options);
+    float q_body_h = 0.0f;
+    if (mq.trans_attr.present) {
+        q_body_h += kQuoteGap + mq.trans_attr.height;
     }
-    mq.total_h = kQuotePadV * 2.0f + mq.byline_h + q_text_h;
+    const std::string& q_body_txt = (q.translation.has_value() && !q.translation->text.empty())
+        ? q.translation->text
+        : q.text;
+    if (!q_body_txt.empty()) {
+        mq.lay_text = make_layout(dw_factory, utf8_to_utf16(q_body_txt), fmt_qtext.Get(), q_inner_w);
+        q_body_h += (mq.trans_attr.present ? 4.0f : kQuoteGap) + mq.lay_text.height;
+    }
+    mq.total_h = kQuotePadV * 2.0f + mq.byline_h + q_body_h;
     return mq;
 }
 
@@ -1041,6 +1151,7 @@ void draw_quote_block(
     ID2D1SolidColorBrush* br_line_border,
     ID2D1SolidColorBrush* br_text,
     ID2D1SolidColorBrush* br_muted,
+    ID2D1SolidColorBrush* br_blue,
     float x,
     float y,
     float box_width
@@ -1073,8 +1184,15 @@ void draw_quote_block(
                        mq.lay_handle.layout.Get(), br_muted,
                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 
+    float q_cur_y = qy + mq.byline_h;
+    if (mq.trans_attr.present) {
+        q_cur_y += kQuoteGap;
+        draw_translation_attr(dc, d2d_factory, mq.trans_attr, br_muted, br_blue, qx, q_cur_y);
+        q_cur_y += mq.trans_attr.height;
+    }
     if (mq.lay_text.layout) {
-        dc->DrawTextLayout({qx, qy + mq.byline_h + kQuoteGap},
+        q_cur_y += (mq.trans_attr.present ? 4.0f : kQuoteGap);
+        dc->DrawTextLayout({qx, q_cur_y},
                            mq.lay_text.layout.Get(), br_text,
                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
@@ -1087,6 +1205,7 @@ struct MeasuredParentPost {
     MeasuredQuote quote;
     MeasuredLayout lay_name;
     MeasuredLayout lay_meta;
+    MeasuredTranslationAttr trans_attr;
     MeasuredLayout lay_body;
     RichTextResult body_rich;
     bool has_body = false;
@@ -1199,7 +1318,19 @@ RenderedBitmap render_prepared(
             }
             float right_h = mp.byline_h;
 
-            const std::string& p_body_txt = !p.reply_text.empty() ? p.reply_text : p.text;
+            bool p_has_tr = p.translation.has_value() && !p.translation->text.empty();
+            if (p_has_tr) {
+                mp.trans_attr = measure_translation_attr(
+                    dw_factory, fmt_pmeta.Get(), p.translation, parent_col_w, 18.0f, 4.5f, options
+                );
+                if (mp.trans_attr.present) {
+                    right_h += (right_h > 0.0f ? 4.0f : 0.0f) + mp.trans_attr.height;
+                }
+            }
+
+            const std::string& p_body_txt = p_has_tr
+                ? p.translation->text
+                : (!p.reply_text.empty() ? p.reply_text : p.text);
             mp.body_rich = build_rich_utf16(p_body_txt);
             mp.has_body = !mp.body_rich.wide_text.empty();
             if (mp.has_body) {
@@ -1276,48 +1407,10 @@ RenderedBitmap render_prepared(
         }
     }
 
-    bool has_translation = tweet.translation.has_value() && !tweet.translation->text.empty();
-    bool trans_is_google = false;
-    std::wstring trans_attr_wide;
-    MeasuredLayout lay_trans_attr;
-    constexpr float kGrokIconSize = 20.0f;
-    constexpr float kGrokIconGap = 5.0f;
-    if (has_translation) {
-        const auto& tr = *tweet.translation;
-        std::string prov;
-        for (char c : tr.provider) {
-            if (!std::isspace(static_cast<unsigned char>(c))) {
-                prov.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-            }
-        }
-        trans_is_google = (prov == "google");
-        std::string src_name = lang_display_name(tr.source_lang, options.chinese_ui);
-        std::string hdr;
-        if (trans_is_google) {
-            if (options.chinese_ui) {
-                hdr = src_name.empty()
-                    ? "\xE7\x94\xB1 Google \xE7\xBF\xBB\xE8\xAF\x91"
-                    : ("\xE7\x94\xB1 Google \xE7\xBF\xBB\xE8\xAF\x91\xE8\x87\xAA " + src_name);
-            } else {
-                hdr = src_name.empty()
-                    ? "Translated by Google"
-                    : ("Translated from " + src_name + " by Google");
-            }
-        } else {
-            if (options.chinese_ui) {
-                hdr = src_name.empty()
-                    ? "\xE7\x94\xB1 Grok \xE7\xBF\xBB\xE8\xAF\x91"
-                    : ("\xE7\xBF\xBB\xE8\xAF\x91\xE8\x87\xAA " + src_name);
-            } else {
-                hdr = src_name.empty()
-                    ? "Translated by Grok"
-                    : ("Translated from " + src_name + " by Grok");
-            }
-        }
-        trans_attr_wide = utf8_to_utf16(hdr);
-        float attr_max_w = trans_is_google ? kContentWidth : (kContentWidth - kGrokIconSize - kGrokIconGap);
-        lay_trans_attr = make_layout(dw_factory, trans_attr_wide, fmt_reply_to.Get(), attr_max_w);
-    }
+    MeasuredTranslationAttr focal_trans_attr = measure_translation_attr(
+        dw_factory, fmt_reply_to.Get(), tweet.translation, kContentWidth, 20.0f, 5.0f, options
+    );
+    bool has_translation = focal_trans_attr.present;
 
     const std::string& focal_text = has_translation
         ? tweet.translation->text
@@ -1403,8 +1496,7 @@ RenderedBitmap render_prepared(
     };
     if (has_reply_to) push_body_item(lay_reply_to.height, 8.0f);
     if (has_translation) {
-        float attr_h = std::max(lay_trans_attr.height, trans_is_google ? 0.0f : kGrokIconSize);
-        push_body_item(attr_h, 6.0f);
+        push_body_item(focal_trans_attr.height, 6.0f);
     }
     if (has_body_text) push_body_item(lay_body.height, kBodyGap);
     if (media_count > 0) push_body_item(media_total_h, kBodyGap);
@@ -1662,6 +1754,12 @@ RenderedBitmap render_prepared(
             }
 
             float ry = p_cur_y + mp.byline_h;
+            if (mp.trans_attr.present) {
+                if (ry > p_cur_y) ry += 4.0f;
+                draw_translation_attr(dc.Get(), d2d_factory, mp.trans_attr, br_muted.Get(), br_blue.Get(),
+                                      right_x, ry);
+                ry += mp.trans_attr.height;
+            }
             if (mp.has_body) {
                 if (ry > p_cur_y) ry += 4.0f;
                 for (const auto& r : mp.body_rich.entity_ranges) {
@@ -1684,7 +1782,7 @@ RenderedBitmap render_prepared(
                 if (ry > p_cur_y) ry += kParentBodyGap;
                 draw_quote_block(dc.Get(), d2d_factory, dw_factory, fc, *pt.quoted, mp.quote,
                                  pb.quote_avatar.Get(), br_line_border.Get(), br_text.Get(), br_muted.Get(),
-                                 right_x, ry, parent_col_w);
+                                 br_blue.Get(), right_x, ry, parent_col_w);
                 ry += mp.quote.total_h;
             }
 
@@ -1776,36 +1874,9 @@ RenderedBitmap render_prepared(
     }
 
     if (has_translation) {
-        float attr_h = std::max(lay_trans_attr.height, trans_is_google ? 0.0f : kGrokIconSize);
-        if (trans_is_google) {
-            size_t g_pos = trans_attr_wide.find(L"Google");
-            if (g_pos != std::wstring::npos && lay_trans_attr.layout) {
-                ComPtr<ID2D1SolidColorBrush> br_gb, br_gr, br_gy, br_gg;
-                dc->CreateSolidColorBrush(to_d2d(rgba(0x42, 0x85, 0xF4)), &br_gb);
-                dc->CreateSolidColorBrush(to_d2d(rgba(0xEA, 0x43, 0x35)), &br_gr);
-                dc->CreateSolidColorBrush(to_d2d(rgba(0xFB, 0xBC, 0x05)), &br_gy);
-                dc->CreateSolidColorBrush(to_d2d(rgba(0x34, 0xA8, 0x53)), &br_gg);
-                lay_trans_attr.layout->SetDrawingEffect(br_gb.Get(), {static_cast<UINT32>(g_pos + 0), 1});
-                lay_trans_attr.layout->SetDrawingEffect(br_gr.Get(), {static_cast<UINT32>(g_pos + 1), 1});
-                lay_trans_attr.layout->SetDrawingEffect(br_gy.Get(), {static_cast<UINT32>(g_pos + 2), 1});
-                lay_trans_attr.layout->SetDrawingEffect(br_gb.Get(), {static_cast<UINT32>(g_pos + 3), 1});
-                lay_trans_attr.layout->SetDrawingEffect(br_gg.Get(), {static_cast<UINT32>(g_pos + 4), 1});
-                lay_trans_attr.layout->SetDrawingEffect(br_gr.Get(), {static_cast<UINT32>(g_pos + 5), 1});
-                lay_trans_attr.layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                     {static_cast<UINT32>(g_pos), 6});
-            }
-            dc->DrawTextLayout({content_x, cur_y + (attr_h - lay_trans_attr.height) * 0.5f},
-                               lay_trans_attr.layout.Get(), br_blue.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        } else {
-            draw_grok_icon(dc.Get(), d2d_factory, br_muted.Get(),
-                           content_x, cur_y + (attr_h - kGrokIconSize) * 0.5f, kGrokIconSize);
-            dc->DrawTextLayout({content_x + kGrokIconSize + kGrokIconGap,
-                                cur_y + (attr_h - lay_trans_attr.height) * 0.5f},
-                               lay_trans_attr.layout.Get(), br_muted.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        }
-        cur_y += attr_h + 6.0f;
+        draw_translation_attr(dc.Get(), d2d_factory, focal_trans_attr, br_muted.Get(), br_blue.Get(),
+                              content_x, cur_y);
+        cur_y += focal_trans_attr.height + 6.0f;
     }
 
     if (has_body_text) {
@@ -1827,7 +1898,7 @@ RenderedBitmap render_prepared(
     if (has_quote && tweet.quoted.has_value()) {
         draw_quote_block(dc.Get(), d2d_factory, dw_factory, fc, *tweet.quoted, main_quote,
                          quote_avatar_bmp.Get(), br_line_border.Get(), br_text.Get(), br_muted.Get(),
-                         content_x, cur_y, kContentWidth);
+                         br_blue.Get(), content_x, cur_y, kContentWidth);
         cur_y += quote_total_h + kBodyGap;
     }
 
@@ -2009,9 +2080,19 @@ void RenderSession::prepare(const TweetData& tweet) {
     impl_->prepared = true;
 }
 
-void RenderSession::set_translation(const std::optional<TweetTranslation>& translation) {
+void RenderSession::set_translations_from(const TweetData& tweet) {
     if (!impl_->prepared) return;
-    impl_->tweet.translation = translation;
+    impl_->tweet.translation = tweet.translation;
+    if (impl_->tweet.quoted.has_value() && tweet.quoted.has_value()) {
+        impl_->tweet.quoted->translation = tweet.quoted->translation;
+    }
+    size_t n = std::min(impl_->tweet.parent_chain.size(), tweet.parent_chain.size());
+    for (size_t i = 0; i < n; ++i) {
+        impl_->tweet.parent_chain[i].translation = tweet.parent_chain[i].translation;
+        if (impl_->tweet.parent_chain[i].quoted.has_value() && tweet.parent_chain[i].quoted.has_value()) {
+            impl_->tweet.parent_chain[i].quoted->translation = tweet.parent_chain[i].quoted->translation;
+        }
+    }
 }
 
 void RenderSession::clear() {
