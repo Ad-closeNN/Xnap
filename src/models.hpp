@@ -131,6 +131,7 @@ struct RenderOptions {
     bool show_metrics = true;
     bool show_date = true;
     bool show_replies = true;
+    bool show_author = true;
     bool chinese_ui = true;
     bool show_mark = false;
     std::string font_family; // Empty = embedded compressed HarmonyOS Sans SC; or installed family name / font file path

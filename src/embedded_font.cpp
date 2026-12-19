@@ -10,6 +10,9 @@ namespace ttp {
 static const uint8_t kEmbeddedHarmonySansTtf[] = {
 #embed "../assets/HarmonyOS_Sans_SC_Regular.ttf"
 };
+static const uint8_t kEmbeddedTwemojiColrv1Woff2[] = {
+#embed "../assets/JdeckedTwemoji-COLRv1.woff2"
+};
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
@@ -20,6 +23,14 @@ const uint8_t* embedded_font_bytes() {
 
 size_t embedded_font_size() {
     return sizeof(kEmbeddedHarmonySansTtf);
+}
+
+const uint8_t* embedded_emoji_font_bytes() {
+    return kEmbeddedTwemojiColrv1Woff2;
+}
+
+size_t embedded_emoji_font_size() {
+    return sizeof(kEmbeddedTwemojiColrv1Woff2);
 }
 #else
 #error "Compiler must support #embed for embedded_font.cpp"

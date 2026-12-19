@@ -43,3 +43,8 @@ ctest --test-dir build --output-on-failure
 # CLI 命令行模式生成截图
 .\build\xnap-cli.exe "https://x.com/NightBracelona/status/2128880080453619830"
 ```
+
+## 鸣谢
+
+- **[xholic](https://xholic.ai/tools/tweet-to-image/)**：感谢 xholic 在推文卡片视觉设计与排版风格方面提供的灵感与参考。
+- **FxTwitter (FixTweet)**：感谢 `api.fxtwitter.com` 提供的公开推文与译文数据接口。

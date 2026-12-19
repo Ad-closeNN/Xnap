@@ -33,7 +33,7 @@ public:
         JsonValue val = parse_value();
         skip_ws();
         if (pos_ != src_.size()) {
-            throw JsonParseError("Unexpected trailing characters in JSON");
+            throw JsonParseError("JSON 末尾存在多余字符");
         }
         return val;
     }
@@ -54,7 +54,7 @@ private:
     }
 
     char peek() const {
-        if (pos_ >= src_.size()) throw JsonParseError("Unexpected end of JSON");
+        if (pos_ >= src_.size()) throw JsonParseError("JSON 内容意外结束");
         return src_[pos_];
     }
 
@@ -74,7 +74,7 @@ private:
     }
 
     uint32_t parse_hex4() {
-        if (pos_ + 4 > src_.size()) throw JsonParseError("Truncated \\u escape in JSON string");
+        if (pos_ + 4 > src_.size()) throw JsonParseError("JSON 字符串中的 \\u 转义不完整");
         uint32_t code = 0;
         for (int i = 0; i < 4; ++i) {
             char c = src_[pos_++];
@@ -82,19 +82,19 @@ private:
             if (c >= '0' && c <= '9') code |= static_cast<uint32_t>(c - '0');
             else if (c >= 'a' && c <= 'f') code |= static_cast<uint32_t>(c - 'a' + 10);
             else if (c >= 'A' && c <= 'F') code |= static_cast<uint32_t>(c - 'A' + 10);
-            else throw JsonParseError("Invalid hex digit in \\u escape");
+            else throw JsonParseError("JSON \\u 转义中包含无效的十六进制字符");
         }
         return code;
     }
 
     std::string parse_string() {
-        if (take() != '"') throw JsonParseError("Expected '\"'");
+        if (take() != '"') throw JsonParseError("JSON 字符串缺少引号 '\"'");
         std::string out;
         while (true) {
             char c = take();
             if (c == '"') break;
             if (static_cast<unsigned char>(c) < 0x20) {
-                throw JsonParseError("Unescaped control character in JSON string");
+                throw JsonParseError("JSON 字符串包含未转义的控制字符");
             }
             if (c != '\\') {
                 out.push_back(c);
@@ -117,18 +117,18 @@ private:
                             pos_ += 2;
                             uint32_t low = parse_hex4();
                             if (low < 0xDC00 || low > 0xDFFF) {
-                                throw JsonParseError("Invalid UTF-16 low surrogate in JSON");
+                                throw JsonParseError("JSON 中存在无效的 UTF-16 低代理项");
                             }
                             cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                         } else {
-                            throw JsonParseError("Unpaired UTF-16 high surrogate in JSON");
+                            throw JsonParseError("JSON 中存在未配对的 UTF-16 高代理项");
                         }
                     }
                     append_utf8(out, cp);
                     break;
                 }
                 default:
-                    throw JsonParseError("Invalid escape sequence in JSON string");
+                    throw JsonParseError("JSON 字符串包含无效的转义序列");
             }
         }
         return out;
@@ -137,7 +137,7 @@ private:
     JsonValue parse_number() {
         size_t start = pos_;
         if (src_[pos_] == '-') ++pos_;
-        if (pos_ >= src_.size()) throw JsonParseError("Invalid JSON number");
+        if (pos_ >= src_.size()) throw JsonParseError("无效的 JSON 数字");
         if (src_[pos_] == '0') {
             ++pos_;
         } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
@@ -145,12 +145,12 @@ private:
                 ++pos_;
             }
         } else {
-            throw JsonParseError("Invalid JSON number");
+            throw JsonParseError("无效的 JSON 数字");
         }
         if (pos_ < src_.size() && src_[pos_] == '.') {
             ++pos_;
             if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
-                throw JsonParseError("Invalid decimal fraction in JSON number");
+                throw JsonParseError("JSON 数字的小数部分无效");
             }
             while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
                 ++pos_;
@@ -160,7 +160,7 @@ private:
             ++pos_;
             if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
             if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
-                throw JsonParseError("Invalid exponent in JSON number");
+                throw JsonParseError("JSON 数字的指数部分无效");
             }
             while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
                 ++pos_;
@@ -170,7 +170,7 @@ private:
         char* end_ptr = nullptr;
         double val = std::strtod(num_str.c_str(), &end_ptr);
         if (end_ptr != num_str.c_str() + num_str.size()) {
-            throw JsonParseError("Failed to parse JSON number");
+            throw JsonParseError("解析 JSON 数字失败");
         }
         return JsonValue{val};
     }
@@ -189,7 +189,7 @@ private:
             skip_ws();
             char c = take();
             if (c == ']') break;
-            if (c != ',') throw JsonParseError("Expected ',' or ']' in JSON array");
+            if (c != ',') throw JsonParseError("JSON 数组中缺少 ',' 或 ']'");
         }
         return JsonValue{std::move(arr)};
     }
@@ -206,13 +206,13 @@ private:
             skip_ws();
             std::string key = parse_string();
             skip_ws();
-            if (take() != ':') throw JsonParseError("Expected ':' in JSON object");
+            if (take() != ':') throw JsonParseError("JSON 对象中缺少 ':'");
             skip_ws();
             obj.insert_or_assign(std::move(key), parse_value());
             skip_ws();
             char c = take();
             if (c == '}') break;
-            if (c != ',') throw JsonParseError("Expected ',' or '}' in JSON object");
+            if (c != ',') throw JsonParseError("JSON 对象中缺少 ',' 或 '}'");
         }
         return JsonValue{std::move(obj)};
     }
@@ -227,7 +227,7 @@ private:
         if (c == 'f' && match("false")) return JsonValue{false};
         if (c == 'n' && match("null")) return JsonValue{nullptr};
         if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
-        throw JsonParseError("Unexpected token in JSON");
+        throw JsonParseError("JSON 中存在非预期的符号");
     }
 };
 

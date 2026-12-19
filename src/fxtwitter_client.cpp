@@ -191,7 +191,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
     uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
 
     if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-        throw std::runtime_error("Invalid URL: " + url);
+        throw std::runtime_error("无效的 URL：" + url);
     }
 
     const wchar_t* ua =
@@ -200,7 +200,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
 
     HINTERNET hSession = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) throw std::runtime_error("WinHttpOpen failed");
+    if (!hSession) throw std::runtime_error("初始化网络会话失败 (WinHttpOpen)");
 
     auto close_session = [&]() { WinHttpCloseHandle(hSession); };
     WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 20000);
@@ -208,7 +208,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
     HINTERNET hConnect = WinHttpConnect(hSession, host_buf, uc.nPort, 0);
     if (!hConnect) {
         close_session();
-        throw std::runtime_error("WinHttpConnect failed for host");
+        throw std::runtime_error("连接服务器失败 (WinHttpConnect)");
     }
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
@@ -219,7 +219,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
     if (!hRequest) {
         WinHttpCloseHandle(hConnect);
         close_session();
-        throw std::runtime_error("WinHttpOpenRequest failed");
+        throw std::runtime_error("创建网络请求失败 (WinHttpOpenRequest)");
     }
 
     DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
@@ -241,7 +241,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         close_session();
-        throw std::runtime_error("WinHTTP request failed (Win32 error " + std::to_string(err) + ")");
+        throw std::runtime_error("网络请求失败 (Win32 错误码 " + std::to_string(err) + ")");
     }
 
     HttpResponse resp;
@@ -264,7 +264,7 @@ HttpResponse winhttp_get(const std::string& url, const std::wstring& extra_heade
             WinHttpCloseHandle(hRequest);
             WinHttpCloseHandle(hConnect);
             close_session();
-            throw std::runtime_error("Response exceeded maximum byte limit");
+            throw std::runtime_error("响应数据超出最大字节限制");
         }
         resp.body.resize(old_size + avail);
         DWORD read = 0;
@@ -384,7 +384,7 @@ std::string normalize_tweet_url(const std::string& raw_input) {
     }
 
     if (token.empty()) {
-        throw std::invalid_argument("Paste a link to an X post, like https://x.com/name/status/123.");
+        throw std::invalid_argument("请粘贴 X 推文链接，例如 https://x.com/name/status/123。");
     }
 
     if (is_all_digits(token)) {
@@ -410,7 +410,7 @@ std::string normalize_tweet_url(const std::string& raw_input) {
     if (host.rfind("www.", 0) == 0) host.erase(0, 4);
 
     if (host.find('.') == std::string::npos) {
-        throw std::invalid_argument("Invalid X post URL: " + raw_input);
+        throw std::invalid_argument("无效的 X 推文链接：" + raw_input);
     }
 
     static const std::unordered_set<std::string> kShortHosts = {"t.co", "pic.x.com", "pic.twitter.com"};
@@ -423,7 +423,7 @@ std::string normalize_tweet_url(const std::string& raw_input) {
             })) {
             return "https://" + host + p;
         }
-        throw std::invalid_argument("Invalid short X link: " + raw_input);
+        throw std::invalid_argument("无效的 X 短链接：" + raw_input);
     }
 
     static const std::unordered_set<std::string> kXHosts = {
@@ -437,9 +437,9 @@ std::string normalize_tweet_url(const std::string& raw_input) {
     }
 
     if (kXHosts.count(host)) {
-        throw std::invalid_argument("That looks like an X page or profile, not a post: " + raw_input);
+        throw std::invalid_argument("这看起来像是 X 主页或个人资料页，而不是具体推文：" + raw_input);
     }
-    throw std::invalid_argument("Only X/Twitter post links are supported: " + raw_input);
+    throw std::invalid_argument("仅支持 X / Twitter 推文链接：" + raw_input);
 }
 
 std::string clean_username(const std::string& raw_username, const std::string& fallback) {
@@ -970,7 +970,7 @@ std::string fetch_tweet_json_raw(const std::string& tweet_url_or_id, const std::
     std::string normalized = normalize_tweet_url(tweet_url_or_id);
     std::string api_url = build_fxtwitter_status_url("", normalized, "", translate_lang);
     if (api_url.empty()) {
-        throw std::invalid_argument("Paste a link to an X post, like https://x.com/name/status/123.");
+        throw std::invalid_argument("请粘贴 X 推文链接，例如 https://x.com/name/status/123。");
     }
 
     HttpResponse resp = winhttp_get(
@@ -981,7 +981,7 @@ std::string fetch_tweet_json_raw(const std::string& tweet_url_or_id, const std::
 
     std::string body(resp.body.begin(), resp.body.end());
     if (resp.status_code < 200 || resp.status_code >= 300) {
-        std::string msg = "FxTwitter API returned HTTP " + std::to_string(resp.status_code);
+        std::string msg = "FxTwitter API 返回 HTTP " + std::to_string(resp.status_code);
         try {
             JsonValue err_json = JsonValue::parse(body);
             std::string m = err_json.get_string("message");
@@ -990,7 +990,17 @@ std::string fetch_tweet_json_raw(const std::string& tweet_url_or_id, const std::
                     m = err_obj->get_string("message");
                 }
             }
-            if (!m.empty()) msg = m;
+            if (!m.empty()) {
+                if (m == "PRIVATE_TWEET") {
+                    msg = "该推文为私密或受保护推文，无法公开获取 (PRIVATE_TWEET)";
+                } else if (m == "NOT_FOUND") {
+                    msg = "未找到该推文，可能已删除或链接有误 (NOT_FOUND)";
+                } else if (m == "API_FAIL") {
+                    msg = "FxTwitter 接口上游请求失败 (API_FAIL)";
+                } else {
+                    msg = m;
+                }
+            }
         } catch (...) {
         }
         throw std::runtime_error(msg);
@@ -1040,6 +1050,24 @@ BadgeType parse_fx_badge(const JsonValue* author_obj) {
     return normalize_badge(author_obj->get_bool("verified", false), author_obj->get_string("verifiedType"));
 }
 
+std::optional<TweetTranslation> parse_fxtwitter_translation(
+    const JsonValue* tweet_obj,
+    bool strip_trailing_tco
+) {
+    if (!tweet_obj) return std::nullopt;
+    const JsonValue* tr_obj = tweet_obj->get("translation");
+    if (!tr_obj || !tr_obj->is_object()) return std::nullopt;
+    std::string tr_text = decode_tweet_text(tr_obj->get_string("text"), strip_trailing_tco);
+    if (tr_text.empty()) return std::nullopt;
+
+    TweetTranslation tr;
+    tr.text = std::move(tr_text);
+    tr.source_lang = to_lower_ascii(trim_ascii_ws(tr_obj->get_string("source_lang")));
+    tr.target_lang = to_lower_ascii(trim_ascii_ws(tr_obj->get_string("target_lang")));
+    tr.provider = tr_obj->get_string("provider");
+    return tr;
+}
+
 TweetData build_tweet_data_from_fxtwitter(
     const JsonValue& payload,
     bool download_images,
@@ -1049,7 +1077,7 @@ TweetData build_tweet_data_from_fxtwitter(
     const JsonValue* tweet_obj = payload.get("tweet");
     if (!tweet_obj || !tweet_obj->is_object()) {
         std::string msg = payload.get_string("message");
-        throw std::runtime_error(msg.empty() ? "Unexpected FxTwitter API JSON payload" : msg);
+        throw std::runtime_error(msg.empty() ? "FxTwitter API 返回了非预期的 JSON 数据" : msg);
     }
 
     const JsonValue* author_obj = tweet_obj->get("author");
@@ -1103,18 +1131,7 @@ TweetData build_tweet_data_from_fxtwitter(
 
     bool has_media = !selected_assets.empty();
     data.text = decode_tweet_text(tweet_obj->get_string("text"), has_media);
-
-    if (const JsonValue* tr_obj = tweet_obj->get("translation"); tr_obj && tr_obj->is_object()) {
-        std::string tr_text = decode_tweet_text(tr_obj->get_string("text"), has_media);
-        if (!tr_text.empty()) {
-            TweetTranslation tr;
-            tr.text = std::move(tr_text);
-            tr.source_lang = to_lower_ascii(trim_ascii_ws(tr_obj->get_string("source_lang")));
-            tr.target_lang = to_lower_ascii(trim_ascii_ws(tr_obj->get_string("target_lang")));
-            tr.provider = tr_obj->get_string("provider");
-            data.translation = std::move(tr);
-        }
-    }
+    data.translation = parse_fxtwitter_translation(tweet_obj, has_media);
 
     std::string uname = clean_username(author_obj ? author_obj->get_string("screen_name") : "", "x");
     std::string dname = trim_ascii_ws(author_obj ? author_obj->get_string("name") : "");
@@ -1190,7 +1207,7 @@ TweetData build_tweet_data(
     }
     if (!payload.get_bool("ok", false) || !tweet_obj) {
         std::string msg = payload.get_string("message");
-        throw std::runtime_error(msg.empty() ? "Unexpected tweet API JSON payload" : msg);
+        throw std::runtime_error(msg.empty() ? "推文 API 返回了非预期的 JSON 数据" : msg);
     }
 
     const JsonValue* author_obj = payload.get("author");
@@ -1317,7 +1334,7 @@ JsonValue fetch_syndication_json(const std::string& tweet_id) {
                       url_encode(tweet_id) + "&lang=en&token=" + url_encode(tok);
     HttpResponse resp = winhttp_get(url, L"Accept: application/json\r\n", 4 * 1024 * 1024);
     if (resp.status_code < 200 || resp.status_code >= 300) {
-        throw std::runtime_error("Syndication HTTP " + std::to_string(resp.status_code));
+        throw std::runtime_error("Syndication 接口返回 HTTP " + std::to_string(resp.status_code));
     }
     std::string body(resp.body.begin(), resp.body.end());
     return JsonValue::parse(body);
@@ -1497,14 +1514,8 @@ void enrich_metrics_from_fxtwitter(TweetData& data) {
     }
 }
 
-} // namespace
-
-TweetData fetch_tweet_data(
+JsonValue fetch_fxtwitter_payload_with_lang(
     const std::string& tweet_url_or_id,
-    bool download_images,
-    bool video_posters,
-    bool prefer_large_media,
-    bool include_reply_chain,
     const std::string& translate_lang,
     const FetchStatusCallback& status_cb
 ) {
@@ -1547,6 +1558,33 @@ TweetData fetch_tweet_data(
             }
         }
     }
+    return payload;
+}
+
+} // namespace
+
+std::optional<TweetTranslation> fetch_tweet_translation(
+    const std::string& tweet_url_or_id,
+    const std::string& translate_lang,
+    bool strip_trailing_tco,
+    const FetchStatusCallback& status_cb
+) {
+    std::string lang = to_lower_ascii(trim_ascii_ws(translate_lang));
+    if (lang.empty()) lang = "zh";
+    JsonValue payload = fetch_fxtwitter_payload_with_lang(tweet_url_or_id, lang, status_cb);
+    return parse_fxtwitter_translation(payload.get("tweet"), strip_trailing_tco);
+}
+
+TweetData fetch_tweet_data(
+    const std::string& tweet_url_or_id,
+    bool download_images,
+    bool video_posters,
+    bool prefer_large_media,
+    bool include_reply_chain,
+    const std::string& translate_lang,
+    const FetchStatusCallback& status_cb
+) {
+    JsonValue payload = fetch_fxtwitter_payload_with_lang(tweet_url_or_id, translate_lang, status_cb);
 
     TweetData data = build_tweet_data(payload, download_images, video_posters, prefer_large_media);
 

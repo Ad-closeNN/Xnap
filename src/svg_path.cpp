@@ -23,13 +23,13 @@ public:
 
     char read_command() {
         skip_sep();
-        if (pos_ >= d_.size()) throw std::runtime_error("Unexpected end of SVG path");
+        if (pos_ >= d_.size()) throw std::runtime_error("SVG 路径意外结束");
         return d_[pos_++];
     }
 
     float read_number() {
         skip_sep();
-        if (pos_ >= d_.size()) throw std::runtime_error("Expected number in SVG path");
+        if (pos_ >= d_.size()) throw std::runtime_error("SVG 路径中缺少数值");
         size_t start = pos_;
         if (d_[pos_] == '+' || d_[pos_] == '-') ++pos_;
         bool seen_digit = false;
@@ -54,14 +54,14 @@ public:
                 }
             }
         }
-        if (!seen_digit) throw std::runtime_error("Invalid number in SVG path");
+        if (!seen_digit) throw std::runtime_error("SVG 路径中存在无效数值");
         return std::strtof(d_.substr(start, pos_ - start).c_str(), nullptr);
     }
 
     int read_flag() {
         skip_sep();
         if (pos_ >= d_.size() || (d_[pos_] != '0' && d_[pos_] != '1')) {
-            throw std::runtime_error("Expected SVG arc flag (0 or 1)");
+            throw std::runtime_error("SVG 弧线标志位无效（应为 0 或 1）");
         }
         return d_[pos_++] - '0';
     }
@@ -91,11 +91,11 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> parse_svg_path(
 ) {
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> geom;
     HRESULT hr = factory->CreatePathGeometry(&geom);
-    if (FAILED(hr)) throw std::runtime_error("CreatePathGeometry failed");
+    if (FAILED(hr)) throw std::runtime_error("创建路径几何对象失败 (CreatePathGeometry)");
 
     Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
     hr = geom->Open(&sink);
-    if (FAILED(hr)) throw std::runtime_error("ID2D1PathGeometry::Open failed");
+    if (FAILED(hr)) throw std::runtime_error("打开路径几何接收器失败");
     sink->SetFillMode(fill_mode);
 
     SvgPathReader r(d);
@@ -117,7 +117,7 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> parse_svg_path(
         if (r.peek_is_command()) {
             cmd = r.read_command();
         } else if (cmd == 0) {
-            throw std::runtime_error("SVG path missing initial command");
+            throw std::runtime_error("SVG 路径缺少起始命令");
         }
 
         switch (cmd) {
@@ -258,13 +258,13 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> parse_svg_path(
                 break;
             }
             default:
-                throw std::runtime_error(std::string("Unsupported SVG path command: ") + cmd);
+                throw std::runtime_error(std::string("不支持的 SVG 路径命令：") + cmd);
         }
     }
 
     close_open_figure();
     hr = sink->Close();
-    if (FAILED(hr)) throw std::runtime_error("ID2D1GeometrySink::Close failed");
+    if (FAILED(hr)) throw std::runtime_error("关闭路径几何接收器失败");
     return geom;
 }
 

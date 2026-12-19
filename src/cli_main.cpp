@@ -7,6 +7,8 @@ namespace ttp {
 const uint8_t* embedded_font_bytes() { return nullptr; }
 size_t embedded_font_size() { return 0; }
 const wchar_t* embedded_font_display_name() { return L"Segoe UI"; }
+const uint8_t* embedded_emoji_font_bytes() { return nullptr; }
+size_t embedded_emoji_font_size() { return 0; }
 } // namespace ttp
 
 #include <windows.h>
@@ -87,7 +89,7 @@ ttp::Theme parse_theme(const std::string& raw) {
     if (v == "light") return ttp::Theme::Light;
     if (v == "dim") return ttp::Theme::Dim;
     if (v == "dark") return ttp::Theme::Dark;
-    throw std::invalid_argument("Invalid --theme: " + raw);
+    throw std::invalid_argument("无效的 --theme 参数：" + raw);
 }
 
 ttp::BackgroundKind parse_background(const std::string& raw) {
@@ -95,7 +97,7 @@ ttp::BackgroundKind parse_background(const std::string& raw) {
     if (v == "gradient") return ttp::BackgroundKind::Gradient;
     if (v == "solid") return ttp::BackgroundKind::Solid;
     if (v == "none") return ttp::BackgroundKind::None;
-    throw std::invalid_argument("Invalid --background: " + raw);
+    throw std::invalid_argument("无效的 --background 参数：" + raw);
 }
 
 int parse_padding(const std::string& raw, bool& is_none) {
@@ -105,7 +107,7 @@ int parse_padding(const std::string& raw, bool& is_none) {
     if (val == "small") return 32;
     if (val == "medium") return 64;
     if (val == "large") return 112;
-    throw std::invalid_argument("Invalid --padding (use none | small | medium | large): " + raw);
+    throw std::invalid_argument("无效的 --padding 参数（可选：none | small | medium | large）：" + raw);
 }
 
 double parse_aspect(const std::string& raw) {
@@ -114,7 +116,7 @@ double parse_aspect(const std::string& raw) {
     if (val == "square") return 1.0;
     if (val == "portrait") return 4.0 / 5.0;
     if (val == "landscape") return 16.0 / 9.0;
-    throw std::invalid_argument("Invalid --aspect (use auto | square | portrait | landscape): " + raw);
+    throw std::invalid_argument("无效的 --aspect 参数（可选：auto | square | portrait | landscape）：" + raw);
 }
 
 void render_one(
@@ -142,17 +144,17 @@ void render_one(
     HANDLE hFile = CreateFileW(wout.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Cannot open output file: " + output_path);
+        throw std::runtime_error("无法打开输出文件：" + output_path);
     }
     DWORD written = 0;
     BOOL ok = WriteFile(hFile, png.data(), static_cast<DWORD>(png.size()), &written, nullptr);
     CloseHandle(hFile);
     if (!ok || written != png.size()) {
-        throw std::runtime_error("Failed writing PNG to: " + output_path);
+        throw std::runtime_error("写入 PNG 文件失败：" + output_path);
     }
 
-    std::cout << "Rendered @" << tweet.author.username << " (" << tweet.tweet_id << ") -> "
-              << output_path << " (" << png.size() << " bytes)\n";
+    std::cout << "已渲染 @" << tweet.author.username << " (" << tweet.tweet_id << ") -> "
+              << output_path << " (" << png.size() << " 字节)\n";
 }
 
 int run_interactive(ttp::RenderOptions opts, bool include_replies, const std::string& default_output) {
@@ -182,7 +184,7 @@ int run_interactive(ttp::RenderOptions opts, bool include_replies, const std::st
             cur.aspect_ratio = parse_aspect(prompt_str("画面比例 [auto/square/portrait/landscape]", "auto"));
 
             int s = std::stoi(prompt_str("导出倍率 [1..4]", std::to_string(cur.scale)));
-            if (s < 1 || s > 4) throw std::invalid_argument("--scale must be 1..4");
+            if (s < 1 || s > 4) throw std::invalid_argument("--scale 必须在 1 到 4 之间");
             cur.scale = s;
 
             cur.font_family = prompt_str("推文字体", cur.font_family);
@@ -190,12 +192,13 @@ int run_interactive(ttp::RenderOptions opts, bool include_replies, const std::st
             cur.show_date = prompt_yes_no("显示发布时间", cur.show_date);
             cur_replies = prompt_yes_no("包含上级回复上下文", cur_replies);
             cur.show_replies = cur_replies;
+            cur.show_author = prompt_yes_no("显示作者头像与账号信息", cur.show_author);
 
             std::string out_path = prompt_str("输出路径 (留空自动命名)", default_output);
             std::cout << "正在拉取并渲染...\n";
             render_one(target, out_path, cur_replies, cur);
         } catch (const std::exception& ex) {
-            std::cerr << "Error: " << ex.what() << "\n";
+            std::cerr << "错误：" << ex.what() << "\n";
         }
         std::cout << "\n";
     }
@@ -204,26 +207,27 @@ int run_interactive(ttp::RenderOptions opts, bool include_replies, const std::st
 
 void print_help() {
     std::cout <<
-R"(Xnap CLI - Pure C++ Tweet-to-Image renderer (FxTwitter API + Direct2D/DirectWrite/WIC)
+R"(Xnap CLI - 纯 C++ 推文截图渲染工具 (FxTwitter API + Direct2D/DirectWrite/WIC)
 
-Usage:
-  xnap-cli                          Enter interactive mode
-  xnap-cli <tweet_url_or_id> [options]
+用法:
+  xnap-cli                          进入交互式引导模式
+  xnap-cli <推文链接或ID> [选项]
 
-Options:
-  -o, --output <path>       Output PNG path (default: <username>-<tweetId>.png)
-  --theme <name>            Card theme: light | dim | dark (default: light)
-  --background <kind>       Frame background: gradient | solid | none (default: none)
-  --solid <id>              Solid preset: graphite | paper | sky | plum (default: graphite)
-  --gradient <id>           Gradient preset: violet | midnight | ocean | sunset | mist (default: violet)
-  --padding <val>           none | small | medium | large (default: none)
-  --aspect <val>            auto | square | portrait | landscape (default: auto)
-  --scale <1..4>            PNG pixel ratio multiplier (default: 2)
-  --font <name_or_path>     System font name(s) or font file (default: Microsoft YaHei UI, Segoe UI)
-  --no-metrics              Hide likes/reposts/replies/bookmarks/views
-  --no-date                 Hide timestamp and date
-  --no-replies              Do not include parent reply chain context
-  -h, --help                Show this help message
+选项:
+  -o, --output <path>       输出 PNG 路径 (默认: <用户名>-<推文ID>.png)
+  --theme <name>            卡片主题: light | dim | dark (默认: light)
+  --background <kind>       背景样式: gradient | solid | none (默认: none)
+  --solid <id>              纯色预设: graphite | paper | sky | plum (默认: graphite)
+  --gradient <id>           渐变预设: violet | midnight | ocean | sunset | mist (默认: violet)
+  --padding <val>           外边距: none | small | medium | large (默认: none)
+  --aspect <val>            画面比例: auto | square | portrait | landscape (默认: auto)
+  --scale <1..4>            导出像素倍率 (默认: 2)
+  --font <name_or_path>     系统字体名称或字体文件路径 (默认: Microsoft YaHei UI, Segoe UI)
+  --no-metrics              隐藏点赞/转发/回复/书签/浏览量
+  --no-date                 隐藏发布时间与日期
+  --no-replies              不包含上级回复链上下文
+  --no-author               隐藏作者头像、名称与账号 ID 等个人信息
+  -h, --help                显示此帮助信息
 )";
 }
 
@@ -236,7 +240,7 @@ int main() {
     int wargc = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     if (!wargv) {
-        std::cerr << "Error: Failed to parse command line\n";
+        std::cerr << "错误：无法解析命令行参数\n";
         return 1;
     }
 
@@ -258,7 +262,7 @@ int main() {
             const std::string& a = args[i];
             auto need_val = [&](const char* flag) -> const std::string& {
                 if (i + 1 >= args.size()) {
-                    throw std::invalid_argument(std::string("Missing value for ") + flag);
+                    throw std::invalid_argument(std::string("选项缺少参数值：") + flag);
                 }
                 return args[++i];
             };
@@ -282,7 +286,7 @@ int main() {
                 opts.aspect_ratio = parse_aspect(need_val("--aspect"));
             } else if (a == "--scale") {
                 int s = std::stoi(need_val("--scale"));
-                if (s < 1 || s > 4) throw std::invalid_argument("--scale must be 1..4");
+                if (s < 1 || s > 4) throw std::invalid_argument("--scale 必须在 1 到 4 之间");
                 opts.scale = s;
             } else if (a == "--font") {
                 opts.font_family = need_val("--font");
@@ -293,12 +297,14 @@ int main() {
             } else if (a == "--no-replies") {
                 include_replies = false;
                 opts.show_replies = false;
+            } else if (a == "--no-author") {
+                opts.show_author = false;
             } else if (!a.empty() && a[0] == '-') {
-                throw std::invalid_argument("Unknown option: " + a);
+                throw std::invalid_argument("未知选项：" + a);
             } else if (target.empty()) {
                 target = a;
             } else {
-                throw std::invalid_argument("Unexpected positional argument: " + a);
+                throw std::invalid_argument("多余的位置参数：" + a);
             }
         }
 
@@ -309,7 +315,7 @@ int main() {
         render_one(target, output_path, include_replies, opts);
         return 0;
     } catch (const std::exception& ex) {
-        std::cerr << "Error: " << ex.what() << "\n";
+        std::cerr << "错误：" << ex.what() << "\n";
         return 1;
     }
 }

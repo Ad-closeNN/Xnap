@@ -2,6 +2,7 @@
 
 #include "models.hpp"
 
+#include <dwrite_3.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -12,6 +13,18 @@
 #include <vector>
 
 namespace ttp {
+
+struct LoadedCustomFont {
+    std::wstring family_name;
+    std::shared_ptr<void> lifetime_guard; // Destroyed after collection releases
+    Microsoft::WRL::ComPtr<IDWriteFontCollection1> collection;
+};
+
+bool load_font_collection_from_file(
+    IDWriteFactory* dw_factory,
+    const std::wstring& file_path,
+    LoadedCustomFont& out
+);
 
 struct RenderedBitmap {
     Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
@@ -31,6 +44,7 @@ public:
     RenderSession& operator=(const RenderSession&) = delete;
 
     void prepare(const TweetData& tweet);
+    void set_translation(const std::optional<TweetTranslation>& translation);
     void clear();
     bool has_tweet() const;
 

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +64,12 @@ TweetData fetch_tweet_data(
     bool prefer_large_media = true,
     bool include_reply_chain = true,
     const std::string& translate_lang = "",
+    const FetchStatusCallback& status_cb = nullptr
+);
+std::optional<TweetTranslation> fetch_tweet_translation(
+    const std::string& tweet_url_or_id,
+    const std::string& translate_lang = "zh",
+    bool strip_trailing_tco = false,
     const FetchStatusCallback& status_cb = nullptr
 );
 

@@ -41,6 +41,8 @@ constexpr UINT WM_APP_FETCH_OK = WM_APP + 1;
 constexpr UINT WM_APP_FETCH_ERR = WM_APP + 2;
 constexpr UINT WM_APP_FETCH_STATUS = WM_APP + 3;
 constexpr UINT WM_APP_REBUILD_PREVIEW = WM_APP + 4;
+constexpr UINT WM_APP_TRANSLATE_OK = WM_APP + 5;
+constexpr UINT WM_APP_TRANSLATE_ERR = WM_APP + 6;
 
 // Minimalist light palette
 constexpr COLORREF kRgbWinBg = RGB(0xF6, 0xF7, 0xF9);
@@ -90,7 +92,8 @@ enum ControlId : int {
     IDC_CHK_DATE = 1702,
     IDC_CHK_REPLIES = 1703,
     IDC_CHK_SMOOTH_SCROLL = 1704,
-    IDC_CHK_TRANSLATE = 1705,
+    IDC_BTN_TRANSLATE = 1705,
+    IDC_CHK_AUTHOR = 1706,
 
     IDM_SAVE_PNG = 2001,
     IDM_SAVE_JPEG = 2002,
@@ -105,11 +108,19 @@ struct FetchResultMsg {
     std::string error;
 };
 
+struct TranslateResultMsg {
+    uint64_t request_id = 0;
+    std::string tweet_key;
+    std::optional<ttp::TweetTranslation> translation;
+    std::string error;
+};
+
 struct ButtonVisual {
     enum class Kind { Primary, Secondary, Segment, Swatch, Switch };
     Kind kind = Kind::Secondary;
     bool active = false;
     bool split_dropdown = false;
+    bool on_card_bg = false;
     bool switch_pos_init = false;
     float switch_pos = 0.0f;
     std::wstring label;
@@ -133,6 +144,7 @@ struct ComboFontEntry {
     std::wstring option_value;
     std::wstring preview_family;
     std::wstring preview_sample;
+    std::shared_ptr<void> font_guard;
     ComPtr<IDWriteFontCollection> preview_collection;
     bool use_ui_for_label = false;
     bool label_has_cjk = false;
@@ -151,6 +163,7 @@ struct AppState {
     HWND font_edit = nullptr;
     HWND font_combo = nullptr;
     HWND btn_font_file = nullptr;
+    HWND btn_translate = nullptr;
 
     std::vector<ComboFontEntry> combo_fonts;
     int committed_font_idx = 0;
@@ -219,11 +232,15 @@ struct AppState {
     float preview_pan_start_x = 0.0f;
     float preview_pan_start_y = 0.0f;
     bool is_fetching = false;
+    bool is_translating = false;
     bool preview_rebuild_pending = false;
     bool was_minimized = false;
-    bool translate_enabled = false;
+    bool showing_translation = false;
+    std::string cached_translation_tweet_key;
+    std::optional<ttp::TweetTranslation> cached_translation;
     uint64_t next_request_id = 1;
     uint64_t active_request_id = 0;
+    uint64_t active_translate_request_id = 0;
     std::wstring status_text = L"就绪";
     COLORREF status_color = kRgbTextMuted;
     std::wstring size_text;
@@ -337,7 +354,8 @@ const ExportFormatSpec& find_export_format_spec(ttp::ImageFormat fmt) {
 constexpr UINT_PTR kTimerSwitchAnim = 2;
 
 void update_button_state(AppState* app, int id, ButtonVisual::Kind kind, bool active, const std::wstring& label,
-                         const ttp::BackgroundPreset* preset = nullptr, bool split_dropdown = false) {
+                         const ttp::BackgroundPreset* preset = nullptr, bool split_dropdown = false,
+                         bool on_card_bg = false) {
     HWND h = GetDlgItem(app->main_hwnd, id);
     if (!h) return;
     auto* vis = reinterpret_cast<ButtonVisual*>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -349,6 +367,7 @@ void update_button_state(AppState* app, int id, ButtonVisual::Kind kind, bool ac
     vis->kind = kind;
     vis->active = active;
     vis->split_dropdown = split_dropdown;
+    vis->on_card_bg = on_card_bg;
     if (!vis->switch_pos_init) {
         vis->switch_pos = active ? 1.0f : 0.0f;
         vis->switch_pos_init = true;
@@ -371,14 +390,16 @@ void update_button_state(AppState* app, int id, ButtonVisual::Kind kind, bool ac
 
 void sync_controls_ui(AppState* app) {
     const auto& o = app->options;
-    update_button_state(app, IDC_BTN_FETCH, ButtonVisual::Kind::Primary, !app->is_fetching,
+    bool busy = app->is_fetching || app->is_translating;
+    update_button_state(app, IDC_BTN_FETCH, ButtonVisual::Kind::Primary, !busy,
                         app->is_fetching ? L"加载中..." : L"生成图片");
-    EnableWindow(app->btn_fetch, !app->is_fetching);
-    EnableWindow(app->btn_save, app->tweet.has_value() && !app->is_fetching);
-    EnableWindow(app->btn_copy, app->tweet.has_value() && !app->is_fetching);
-    update_button_state(app, IDC_BTN_SAVE, ButtonVisual::Kind::Secondary, app->tweet.has_value(),
+    EnableWindow(app->btn_fetch, !busy);
+    EnableWindow(app->btn_save, app->tweet.has_value() && !busy);
+    EnableWindow(app->btn_copy, app->tweet.has_value() && !busy);
+    EnableWindow(app->btn_translate, app->tweet.has_value() && !busy);
+    update_button_state(app, IDC_BTN_SAVE, ButtonVisual::Kind::Secondary, false,
                         find_export_format_spec(app->export_format).short_btn_label, nullptr, true);
-    update_button_state(app, IDC_BTN_COPY, ButtonVisual::Kind::Secondary, app->tweet.has_value(), L"复制图片");
+    update_button_state(app, IDC_BTN_COPY, ButtonVisual::Kind::Secondary, false, L"复制图片");
 
     update_button_state(app, IDC_THEME_LIGHT, ButtonVisual::Kind::Segment, o.theme == ttp::Theme::Light, L"浅色");
     update_button_state(app, IDC_THEME_DIM, ButtonVisual::Kind::Segment, o.theme == ttp::Theme::Dim, L"深蓝");
@@ -430,9 +451,14 @@ void sync_controls_ui(AppState* app) {
     update_button_state(app, IDC_CHK_METRICS, ButtonVisual::Kind::Switch, o.show_metrics, L"互动数据与浏览量");
     update_button_state(app, IDC_CHK_DATE, ButtonVisual::Kind::Switch, o.show_date, L"发布时间");
     update_button_state(app, IDC_CHK_REPLIES, ButtonVisual::Kind::Switch, o.show_replies, L"回复上下文");
+    update_button_state(app, IDC_CHK_AUTHOR, ButtonVisual::Kind::Switch, o.show_author, L"作者信息");
     update_button_state(app, IDC_CHK_SMOOTH_SCROLL, ButtonVisual::Kind::Switch, app->smooth_scroll, L"平滑滚动");
-    update_button_state(app, IDC_CHK_TRANSLATE, ButtonVisual::Kind::Switch, app->translate_enabled, L"翻译为中文");
-    update_button_state(app, IDC_BTN_FONT_FILE, ButtonVisual::Kind::Secondary, true, L"字体文件");
+    const wchar_t* tr_label = app->is_translating ? L"翻译中..."
+                            : (app->showing_translation ? L"还原原文" : L"翻译为中文");
+    update_button_state(app, IDC_BTN_TRANSLATE, ButtonVisual::Kind::Secondary, app->showing_translation,
+                        tr_label, nullptr, false, true);
+    update_button_state(app, IDC_BTN_FONT_FILE, ButtonVisual::Kind::Secondary, false,
+                        L"字体文件", nullptr, false, true);
 }
 
 std::wstring pick_dwrite_localized_name(IDWriteLocalizedStrings* names) {
@@ -558,20 +584,13 @@ ComboFontEntry build_custom_font_entry(
     entry.preview_family = app->ui_font_family;
     entry.preview_collection = app->ui_font_col;
 
-    if (app && app->ui_dw5) {
-        ComPtr<IDWriteFontFile> ff;
-        ComPtr<IDWriteFontSetBuilder1> builder;
-        ComPtr<IDWriteFontSet> fset;
-        ComPtr<IDWriteFontCollection1> col;
-        if (SUCCEEDED(app->ui_dw5->CreateFontFileReference(file_path.c_str(), nullptr, &ff)) &&
-            SUCCEEDED(app->ui_dw5->CreateFontSetBuilder(&builder)) &&
-            SUCCEEDED(builder->AddFontFile(ff.Get())) &&
-            SUCCEEDED(builder->CreateFontSet(&fset)) &&
-            SUCCEEDED(app->ui_dw5->CreateFontCollectionFromFontSet(fset.Get(), &col)) &&
-            col && col->GetFontFamilyCount() > 0) {
+    if (app && app->dw_factory) {
+        ttp::LoadedCustomFont loaded;
+        if (ttp::load_font_collection_from_file(app->dw_factory.Get(), file_path, loaded) &&
+            loaded.collection && loaded.collection->GetFontFamilyCount() > 0) {
             ComPtr<IDWriteFontFamily1> fam;
             ComPtr<IDWriteLocalizedStrings> names;
-            if (SUCCEEDED(col->GetFontFamily(0, &fam)) && fam) {
+            if (SUCCEEDED(loaded.collection->GetFontFamily(0, &fam)) && fam) {
                 if (SUCCEEDED(fam->GetFamilyNames(&names))) {
                     std::wstring fam_name = pick_dwrite_localized_name(names.Get());
                     if (fam_name.empty()) fam_name = get_dwrite_english_name(names.Get());
@@ -579,7 +598,8 @@ ComboFontEntry build_custom_font_entry(
                         entry.preview_family = fam_name;
                     }
                 }
-                entry.preview_collection = col;
+                entry.font_guard = std::move(loaded.lifetime_guard);
+                entry.preview_collection = loaded.collection;
                 entry.label_has_cjk = has_cjk_ideograph(entry.preview_family);
                 inspect_dwrite_font_family(fam.Get(), entry);
             }
@@ -750,7 +770,7 @@ void browse_font_file_dialog(AppState* app) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = app->main_hwnd;
-    ofn.lpstrFilter = L"\u5B57\u4F53\u6587\u4EF6 (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0\u6240\u6709\u6587\u4EF6 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"\u5B57\u4F53\u6587\u4EF6 (*.ttf;*.otf;*.ttc;*.woff;*.woff2)\0*.ttf;*.otf;*.ttc;*.woff;*.woff2\0\u6240\u6709\u6587\u4EF6 (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -872,12 +892,96 @@ void rebuild_preview(AppState* app) {
     }
 }
 
-std::string active_translate_target(const AppState* app) {
-    return (app && app->translate_enabled) ? "zh" : "";
+std::string tweet_cache_key(const ttp::TweetData& t) {
+    if (!t.tweet_id.empty() && t.tweet_id != "post") return "id:" + t.tweet_id;
+    if (!t.tweet_url.empty()) return "url:" + t.tweet_url;
+    return "txt:" + t.text;
+}
+
+std::wstring format_translation_lang_suffix(const ttp::TweetTranslation& tr) {
+    if (!tr.source_lang.empty() && !tr.target_lang.empty()) {
+        return L"（" + ttp::utf8_to_utf16(tr.source_lang) + L" → " +
+               ttp::utf8_to_utf16(tr.target_lang) + L"）";
+    }
+    return L"";
+}
+
+void apply_translation_state(
+    AppState* app,
+    const std::optional<ttp::TweetTranslation>& tr,
+    bool show_translation
+) {
+    if (!app || !app->tweet.has_value()) return;
+    app->showing_translation = show_translation && tr.has_value() && !tr->text.empty();
+    app->tweet->translation = app->showing_translation ? tr : std::nullopt;
+    app->render_session.set_translation(app->tweet->translation);
+    sync_controls_ui(app);
+    rebuild_preview(app);
+}
+
+void toggle_or_fetch_translation(AppState* app) {
+    if (!app || !app->tweet.has_value() || app->is_fetching || app->is_translating) return;
+
+    if (app->showing_translation) {
+        apply_translation_state(app, std::nullopt, false);
+        set_status(app, L"已还原原文（译文已缓存，再次点击可直接切换）", kRgbSuccess);
+        return;
+    }
+
+    std::string key = tweet_cache_key(*app->tweet);
+    if (app->cached_translation.has_value() && !app->cached_translation->text.empty() &&
+        app->cached_translation_tweet_key == key) {
+        apply_translation_state(app, app->cached_translation, true);
+        set_status(app, L"已切换中文译文" + format_translation_lang_suffix(*app->cached_translation) +
+                   L"（已命中缓存）", kRgbSuccess);
+        return;
+    }
+
+    std::string target = !app->tweet->tweet_url.empty() ? app->tweet->tweet_url : app->tweet->tweet_id;
+    if (target.empty()) {
+        set_status(app, L"当前推文缺少链接信息，无法请求翻译", kRgbError);
+        return;
+    }
+
+    std::string api_url = ttp::build_fxtwitter_status_url(
+        app->tweet->author.username, app->tweet->tweet_url, app->tweet->tweet_id, "zh"
+    );
+    bool strip_tco = !app->tweet->media.empty();
+
+    app->is_translating = true;
+    uint64_t req_id = app->next_request_id++;
+    app->active_translate_request_id = req_id;
+    sync_controls_ui(app);
+    std::wstring status_msg = L"正在请求中文译文...";
+    if (!api_url.empty()) {
+        status_msg += L" " + ttp::utf8_to_utf16(api_url);
+    }
+    set_status(app, status_msg);
+
+    HWND hwnd = app->main_hwnd;
+    std::thread([hwnd, req_id, key, target, strip_tco]() {
+        auto* msg = new TranslateResultMsg();
+        msg->request_id = req_id;
+        msg->tweet_key = key;
+        try {
+            auto status_cb = [hwnd, req_id](const std::string& utf8_status) {
+                auto* ws = new std::wstring(ttp::utf8_to_utf16(utf8_status));
+                if (!PostMessageW(hwnd, WM_APP_FETCH_STATUS, static_cast<WPARAM>(req_id),
+                                  reinterpret_cast<LPARAM>(ws))) {
+                    delete ws;
+                }
+            };
+            msg->translation = ttp::fetch_tweet_translation(target, "zh", strip_tco, status_cb);
+            PostMessageW(hwnd, WM_APP_TRANSLATE_OK, 0, reinterpret_cast<LPARAM>(msg));
+        } catch (const std::exception& ex) {
+            msg->error = ex.what();
+            PostMessageW(hwnd, WM_APP_TRANSLATE_ERR, 0, reinterpret_cast<LPARAM>(msg));
+        }
+    }).detach();
 }
 
 void start_fetch(AppState* app, const std::string& raw_url) {
-    if (app->is_fetching) return;
+    if (app->is_fetching || app->is_translating) return;
     std::string trimmed = raw_url;
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(0, 1);
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
@@ -886,17 +990,16 @@ void start_fetch(AppState* app, const std::string& raw_url) {
         return;
     }
 
-    std::string target_lang = active_translate_target(app);
-
     app->is_fetching = true;
     uint64_t req_id = app->next_request_id++;
     app->active_request_id = req_id;
+    app->active_translate_request_id = 0;
     sync_controls_ui(app);
     if (app->preview_hwnd) InvalidateRect(app->preview_hwnd, nullptr, FALSE);
     std::wstring status_msg = L"正在拉取推文、上下文回复与图片...";
     try {
         std::string normalized = ttp::normalize_tweet_url(trimmed);
-        std::string api_url = ttp::build_fxtwitter_status_url("", normalized, "", target_lang);
+        std::string api_url = ttp::build_fxtwitter_status_url("", normalized, "");
         if (!api_url.empty()) {
             status_msg += L" " + ttp::utf8_to_utf16(api_url);
         }
@@ -905,7 +1008,7 @@ void start_fetch(AppState* app, const std::string& raw_url) {
     set_status(app, status_msg);
 
     HWND hwnd = app->main_hwnd;
-    std::thread([hwnd, req_id, trimmed, target_lang]() {
+    std::thread([hwnd, req_id, trimmed]() {
         auto* msg = new FetchResultMsg();
         msg->request_id = req_id;
         try {
@@ -916,7 +1019,7 @@ void start_fetch(AppState* app, const std::string& raw_url) {
                     delete ws;
                 }
             };
-            msg->tweet = ttp::fetch_tweet_data(trimmed, true, true, true, true, target_lang, status_cb);
+            msg->tweet = ttp::fetch_tweet_data(trimmed, true, true, true, true, "", status_cb);
             PostMessageW(hwnd, WM_APP_FETCH_OK, 0, reinterpret_cast<LPARAM>(msg));
         } catch (const std::exception& ex) {
             msg->error = ex.what();
@@ -1007,7 +1110,7 @@ void draw_dw_text_styled(
     if (br) {
         rt->DrawText(
             text.c_str(), static_cast<UINT32>(text.size()), fmt.Get(),
-            rect, br.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP
+            rect, br.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
         );
     }
 }
@@ -1157,7 +1260,7 @@ void draw_owner_button(AppState* app, const DRAWITEMSTRUCT* dis) {
     app->dc_rt->BeginDraw();
 
     if (vis->kind == ButtonVisual::Kind::Primary || vis->kind == ButtonVisual::Kind::Secondary) {
-        app->dc_rt->Clear(d2d_rgb(0xF6, 0xF7, 0xF9));
+        app->dc_rt->Clear(vis->on_card_bg ? d2d_rgb(0xFF, 0xFF, 0xFF) : d2d_rgb(0xF6, 0xF7, 0xF9));
     } else if (vis->kind == ButtonVisual::Kind::Segment) {
         app->dc_rt->Clear(d2d_rgb(0xF1, 0xF3, 0xF5));
     } else {
@@ -1260,6 +1363,10 @@ void draw_owner_button(AppState* app, const DRAWITEMSTRUCT* dis) {
                           : (pressed ? d2d_rgb(0x18, 0x79, 0xBD) : d2d_rgb(0x1D, 0x9B, 0xF0));
             border = bg;
             fg = d2d_rgb(0xFF, 0xFF, 0xFF);
+        } else if (vis->active && !disabled) {
+            bg = pressed ? d2d_rgb(0xDB, 0xEE, 0xFC) : d2d_rgb(0xE8, 0xF5, 0xFD);
+            border = d2d_rgb(0x1D, 0x9B, 0xF0);
+            fg = d2d_rgb(0x1D, 0x9B, 0xF0);
         } else {
             bg = pressed ? d2d_rgb(0xF1, 0xF5, 0xF9) : d2d_rgb(0xFF, 0xFF, 0xFF);
             border = disabled ? d2d_rgb(0xE8, 0xEC, 0xF0) : d2d_rgb(0xD5, 0xDC, 0xE3);
@@ -1956,8 +2063,8 @@ void layout_window(AppState* app) {
     app->sidebar_rect = {side_x, body_y, side_x + side_w, body_y + body_h};
 
     // Total ideal sidebar height in 96-DPI DIPs:
-    // pad_in*2 (28) + 5*seg(56) + swatch(36) + font(93) + display(108) + preview(52) + translate(44) = 641
-    const int ideal_side_h = dp(app, 641);
+    // pad_in*2 (28) + 5*seg(56) + swatch(36) + font(93) + display(135) + preview(52) + translate(49) = 673
+    const int ideal_side_h = dp(app, 673);
     float fit_y = (ideal_side_h > body_h && body_h > 0)
         ? std::max(0.68f, static_cast<float>(body_h) / static_cast<float>(ideal_side_h))
         : 1.0f;
@@ -2049,12 +2156,14 @@ void layout_window(AppState* app) {
     MoveWindow(GetDlgItem(app->main_hwnd, IDC_CHK_DATE), side_x + pad_in, cy, inner_w, row_h, TRUE);
     cy += row_h + sy_dp(2);
     MoveWindow(GetDlgItem(app->main_hwnd, IDC_CHK_REPLIES), side_x + pad_in, cy, inner_w, row_h, TRUE);
+    cy += row_h + sy_dp(2);
+    MoveWindow(GetDlgItem(app->main_hwnd, IDC_CHK_AUTHOR), side_x + pad_in, cy, inner_w, row_h, TRUE);
     cy += row_h + sy_dp(10);
     add_lbl(L"预览交互");
     MoveWindow(GetDlgItem(app->main_hwnd, IDC_CHK_SMOOTH_SCROLL), side_x + pad_in, cy, inner_w, row_h, TRUE);
     cy += row_h + sy_dp(8);
     add_lbl(L"推文翻译");
-    MoveWindow(GetDlgItem(app->main_hwnd, IDC_CHK_TRANSLATE), side_x + pad_in, cy, inner_w, row_h, TRUE);
+    MoveWindow(app->btn_translate, side_x + pad_in, cy, inner_w, sy_dp(30), TRUE);
 
     int prev_x = side_x + side_w + dp(app, 14);
     int prev_w = std::max(dp(app, 240), W - prev_x - m);
@@ -2249,12 +2358,12 @@ void copy_image_to_clipboard(AppState* app) {
         std::vector<uint8_t> top_down(static_cast<size_t>(stride) * h);
         WICRect rc{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
         if (FAILED(rendered.bitmap->CopyPixels(&rc, stride, static_cast<UINT>(top_down.size()), top_down.data()))) {
-            throw std::runtime_error("CopyPixels failed");
+            throw std::runtime_error("读取渲染位图像素失败 (CopyPixels)");
         }
 
         SIZE_T dib_size = sizeof(BITMAPINFOHEADER) + static_cast<SIZE_T>(stride) * h;
         HGLOBAL h_dib = GlobalAlloc(GMEM_MOVEABLE, dib_size);
-        if (!h_dib) throw std::runtime_error("GlobalAlloc(DIB) failed");
+        if (!h_dib) throw std::runtime_error("分配剪贴板 DIB 内存失败 (GlobalAlloc)");
         uint8_t* dib_ptr = static_cast<uint8_t*>(GlobalLock(h_dib));
         auto* bih = reinterpret_cast<BITMAPINFOHEADER*>(dib_ptr);
         *bih = BITMAPINFOHEADER{};
@@ -2287,7 +2396,7 @@ void copy_image_to_clipboard(AppState* app) {
         HGLOBAL h_png = GlobalAlloc(GMEM_MOVEABLE, png_bytes.size());
         if (!h_png) {
             GlobalFree(h_dib);
-            throw std::runtime_error("GlobalAlloc(PNG) failed");
+            throw std::runtime_error("分配剪贴板 PNG 内存失败 (GlobalAlloc)");
         }
         void* png_ptr = GlobalLock(h_png);
         std::memcpy(png_ptr, png_bytes.data(), png_bytes.size());
@@ -2296,7 +2405,7 @@ void copy_image_to_clipboard(AppState* app) {
         if (!OpenClipboard(app->main_hwnd)) {
             GlobalFree(h_dib);
             GlobalFree(h_png);
-            throw std::runtime_error("OpenClipboard failed");
+            throw std::runtime_error("打开系统剪贴板失败，可能被其他程序占用");
         }
         EmptyClipboard();
         UINT cf_png = RegisterClipboardFormatW(L"PNG");
@@ -2570,8 +2679,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             mk_btn(IDC_CHK_METRICS);
             mk_btn(IDC_CHK_DATE);
             mk_btn(IDC_CHK_REPLIES);
+            mk_btn(IDC_CHK_AUTHOR);
             mk_btn(IDC_CHK_SMOOTH_SCROLL);
-            mk_btn(IDC_CHK_TRANSLATE);
+            app->btn_translate = mk_btn(IDC_BTN_TRANSLATE);
 
             app->preview_hwnd = CreateWindowExW(
                 0, L"XnapPreview", L"", WS_CHILD | WS_VISIBLE,
@@ -2597,6 +2707,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     app->tweet = ttp::build_tweet_data(ttp::JsonValue::parse(raw), false);
                     app->render_session.prepare(*app->tweet);
+                    if (app->tweet->translation.has_value() && !app->tweet->translation->text.empty()) {
+                        app->cached_translation_tweet_key = tweet_cache_key(*app->tweet);
+                        app->cached_translation = app->tweet->translation;
+                        app->showing_translation = true;
+                    }
                     if (!app->tweet->tweet_url.empty()) {
                         SetWindowTextW(app->url_edit, ttp::utf8_to_utf16(app->tweet->tweet_url).c_str());
                     }
@@ -2632,7 +2747,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 app->switch_anim_last_tick = now;
                 float alpha = 1.0f - std::exp(-24.0f * dt);
                 bool any_active = false;
-                for (int id : {IDC_CHK_METRICS, IDC_CHK_DATE, IDC_CHK_REPLIES, IDC_CHK_SMOOTH_SCROLL, IDC_CHK_TRANSLATE}) {
+                for (int id : {IDC_CHK_METRICS, IDC_CHK_DATE, IDC_CHK_REPLIES, IDC_CHK_AUTHOR, IDC_CHK_SMOOTH_SCROLL}) {
                     HWND h = GetDlgItem(hwnd, id);
                     if (!h) continue;
                     auto* vis = reinterpret_cast<ButtonVisual*>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -2806,6 +2921,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 case IDC_CHK_METRICS: app->options.show_metrics = !app->options.show_metrics; break;
                 case IDC_CHK_DATE: app->options.show_date = !app->options.show_date; break;
                 case IDC_CHK_REPLIES: app->options.show_replies = !app->options.show_replies; break;
+                case IDC_CHK_AUTHOR: app->options.show_author = !app->options.show_author; break;
                 case IDC_CHK_SMOOTH_SCROLL:
                     app->smooth_scroll = !app->smooth_scroll;
                     if (!app->smooth_scroll) {
@@ -2813,10 +2929,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     }
                     scale_only = true;
                     break;
-                case IDC_CHK_TRANSLATE:
-                    app->translate_enabled = !app->translate_enabled;
-                    scale_only = true;
-                    break;
+                case IDC_BTN_TRANSLATE:
+                    toggle_or_fetch_translation(app);
+                    return 0;
                 default:
                     if (id >= IDC_SWATCH_BASE && id < IDC_SWATCH_BASE + 5) {
                         size_t idx = static_cast<size_t>(id - IDC_SWATCH_BASE);
@@ -2876,7 +2991,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
         case WM_APP_FETCH_STATUS: {
             std::unique_ptr<std::wstring> msg_ptr(reinterpret_cast<std::wstring*>(lparam));
-            if (static_cast<uint64_t>(wparam) == app->active_request_id && msg_ptr) {
+            uint64_t req_id = static_cast<uint64_t>(wparam);
+            if ((req_id == app->active_request_id || req_id == app->active_translate_request_id) && msg_ptr) {
                 set_status(app, *msg_ptr, kRgbTextMuted);
             }
             return 0;
@@ -2886,6 +3002,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (msg_ptr->request_id == app->active_request_id) {
                 app->is_fetching = false;
                 app->tweet = std::move(msg_ptr->tweet);
+                std::string new_key = tweet_cache_key(*app->tweet);
+                app->showing_translation = false;
+                if (new_key != app->cached_translation_tweet_key) {
+                    app->cached_translation_tweet_key.clear();
+                    app->cached_translation.reset();
+                }
                 app->render_session.prepare(*app->tweet);
                 reset_preview_view(app);
                 sync_controls_ui(app);
@@ -2893,20 +3015,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 std::wstring status = L"已加载 @" + ttp::utf8_to_utf16(app->tweet->author.username);
                 if (!app->tweet->parent_chain.empty()) {
                     status += L"（含 " + std::to_wstring(app->tweet->parent_chain.size()) + L" 条上级回复）";
-                }
-                if (app->tweet->translation.has_value()) {
-                    const auto& tr = *app->tweet->translation;
-                    if (!tr.source_lang.empty() && !tr.target_lang.empty()) {
-                        status += L"（含译文 " + ttp::utf8_to_utf16(tr.source_lang) + L" → " +
-                                  ttp::utf8_to_utf16(tr.target_lang) + L"）";
-                    } else {
-                        status += L"（含译文）";
-                    }
-                } else if (app->translate_enabled) {
-                    std::string tgt = active_translate_target(app);
-                    if (!tgt.empty() && app->tweet->lang != tgt) {
-                        status += L"（未获取到译文）";
-                    }
                 }
                 set_status(app, status, kRgbSuccess);
             }
@@ -2922,6 +3030,38 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             }
             return 0;
         }
+        case WM_APP_TRANSLATE_OK: {
+            std::unique_ptr<TranslateResultMsg> msg_ptr(reinterpret_cast<TranslateResultMsg*>(lparam));
+            if (msg_ptr->request_id == app->active_translate_request_id) {
+                app->is_translating = false;
+                bool same_tweet = app->tweet.has_value() &&
+                                  (tweet_cache_key(*app->tweet) == msg_ptr->tweet_key);
+                if (same_tweet && msg_ptr->translation.has_value() && !msg_ptr->translation->text.empty()) {
+                    app->cached_translation_tweet_key = msg_ptr->tweet_key;
+                    app->cached_translation = msg_ptr->translation;
+                    apply_translation_state(app, app->cached_translation, true);
+                    set_status(app, L"已获取中文译文" + format_translation_lang_suffix(*app->cached_translation) +
+                               L"（已缓存）", kRgbSuccess);
+                } else {
+                    sync_controls_ui(app);
+                    if (same_tweet && app->tweet->lang == "zh") {
+                        set_status(app, L"该推文已是中文，无需翻译", kRgbTextMuted);
+                    } else {
+                        set_status(app, L"未获取到中文译文，可稍后再试", kRgbError);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_APP_TRANSLATE_ERR: {
+            std::unique_ptr<TranslateResultMsg> msg_ptr(reinterpret_cast<TranslateResultMsg*>(lparam));
+            if (msg_ptr->request_id == app->active_translate_request_id) {
+                app->is_translating = false;
+                sync_controls_ui(app);
+                set_status(app, L"翻译请求失败：" + ttp::utf8_to_utf16(msg_ptr->error), kRgbError);
+            }
+            return 0;
+        }
         case WM_DESTROY: {
             stop_smooth_scroll(app, false);
             for (int id : std::initializer_list<int>{
@@ -2933,8 +3073,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                      IDC_ASPECT_AUTO, IDC_ASPECT_SQUARE, IDC_ASPECT_PORTRAIT, IDC_ASPECT_LANDSCAPE,
                      IDC_SCALE_1, IDC_SCALE_2, IDC_SCALE_3, IDC_SCALE_4,
                      IDC_BTN_FONT_FILE,
-                     IDC_CHK_METRICS, IDC_CHK_DATE, IDC_CHK_REPLIES, IDC_CHK_SMOOTH_SCROLL,
-                     IDC_CHK_TRANSLATE
+                     IDC_CHK_METRICS, IDC_CHK_DATE, IDC_CHK_REPLIES, IDC_CHK_AUTHOR, IDC_CHK_SMOOTH_SCROLL,
+                     IDC_BTN_TRANSLATE
                  }) {
                 HWND h = GetDlgItem(hwnd, id);
                 if (h) {

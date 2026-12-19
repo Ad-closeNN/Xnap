@@ -497,6 +497,60 @@ void test_fxtwitter_build_tweet_data() {
     td_tr.translation->source_lang = "es";
     auto tr_google_png = ttp::render_tweet_to_png(td_tr, ttp::RenderOptions{});
     assert(!tr_google_png.empty());
+
+    ttp::RenderOptions anon_opts;
+    anon_opts.show_author = false;
+    auto anon_png = ttp::render_tweet_to_png(td, anon_opts);
+    assert(!anon_png.empty());
+    assert(anon_png.size() < png.size());
+
+    ttp::TweetData chain_td = td;
+    chain_td.reply_to_handles = {"@alice"};
+    ttp::TweetData parent_td = td;
+    parent_td.tweet_id = "2129148917371511100";
+    parent_td.author.username = "alice";
+    parent_td.author.display_name = "Alice";
+    chain_td.parent_chain.push_back(parent_td);
+    auto anon_chain_png = ttp::render_tweet_to_png(chain_td, anon_opts);
+    assert(!anon_chain_png.empty());
+
+    // Verify embedded COLRv1 Twemoji WOFF2 + WOFF2 file import + actual colored pixel output
+    assert(ttp::embedded_emoji_font_bytes() != nullptr);
+    assert(ttp::embedded_emoji_font_size() > 100000 && ttp::embedded_emoji_font_size() < 2u * 1024u * 1024u);
+
+    ttp::TweetData emoji_td;
+    emoji_td.tweet_id = "2133778388502638690";
+    emoji_td.text = "\xF0\x9F\x9A\x80\xF0\x9F\x94\xA5\xE2\x9C\xA8\xF0\x9F\xA5\xB0\xF0\x9F\x87\xAF\xF0\x9F\x87\xB5"; // 🚀🔥✨🥰🇯🇵
+    ttp::RenderOptions emoji_opts;
+    emoji_opts.show_author = false;
+    emoji_opts.show_metrics = false;
+    emoji_opts.show_date = false;
+    emoji_opts.scale = 1;
+    auto emoji_wic = ttp::render_tweet_to_wic_bitmap(emoji_td, emoji_opts);
+    assert(emoji_wic.bitmap && emoji_wic.pixel_width > 0 && emoji_wic.pixel_height > 0);
+    std::vector<uint8_t> emoji_px(static_cast<size_t>(emoji_wic.pixel_width) * emoji_wic.pixel_height * 4);
+    WICRect erc{0, 0, static_cast<INT>(emoji_wic.pixel_width), static_cast<INT>(emoji_wic.pixel_height)};
+    assert(SUCCEEDED(emoji_wic.bitmap->CopyPixels(&erc, emoji_wic.pixel_width * 4,
+                                                  static_cast<UINT>(emoji_px.size()), emoji_px.data())));
+    int color_pixels = 0;
+    for (size_t i = 0; i + 3 < emoji_px.size(); i += 4) {
+        int b = emoji_px[i + 0];
+        int g = emoji_px[i + 1];
+        int r = emoji_px[i + 2];
+        if (std::abs(r - g) > 15 || std::abs(g - b) > 15 || std::abs(r - b) > 15) {
+            ++color_pixels;
+        }
+    }
+    assert(color_pixels > 50);
+
+    const char* woff2_rel = (GetFileAttributesA("assets/JdeckedTwemoji-COLRv1.woff2") != INVALID_FILE_ATTRIBUTES)
+        ? "assets/JdeckedTwemoji-COLRv1.woff2"
+        : "../assets/JdeckedTwemoji-COLRv1.woff2";
+    assert(GetFileAttributesA(woff2_rel) != INVALID_FILE_ATTRIBUTES);
+    ttp::RenderOptions woff2_opts = emoji_opts;
+    woff2_opts.font_family = std::string("Segoe UI, ") + woff2_rel;
+    auto woff2_png = ttp::render_tweet_to_png(emoji_td, woff2_opts);
+    assert(!woff2_png.empty());
 }
 
 } // namespace

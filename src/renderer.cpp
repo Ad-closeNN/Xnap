@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <numbers>
@@ -281,6 +282,7 @@ PreparedTweetAssets decode_tweet_assets(IWICImagingFactory* wic, const TweetData
 }
 
 struct InMemoryLoaderGuard {
+    std::shared_ptr<std::vector<uint8_t>> owned_bytes; // Destroyed AFTER dw5/loader unregister
     ComPtr<IDWriteFactory5> dw5;
     ComPtr<IDWriteInMemoryFontFileLoader> loader;
     ~InMemoryLoaderGuard() {
@@ -291,8 +293,8 @@ struct InMemoryLoaderGuard {
 };
 
 struct FontConfig {
-    std::shared_ptr<InMemoryLoaderGuard> mem_loader; // Destroyed last after collection releases
-    std::vector<std::shared_ptr<InMemoryLoaderGuard>> extra_loaders;
+    std::shared_ptr<void> mem_loader; // Destroyed last after collection releases
+    std::vector<std::shared_ptr<void>> extra_loaders;
     ComPtr<IDWriteFontCollection> collection;
     ComPtr<IDWriteFontFallback> fallback;
     std::wstring family = L"Segoe UI";
@@ -325,7 +327,8 @@ std::wstring pick_localized_font_name(IDWriteLocalizedStrings* names) {
 bool build_collection_from_font_file(
     IDWriteFactory5* dw5,
     IDWriteFontFile* font_file,
-    FontConfig& cfg
+    std::wstring& out_family,
+    ComPtr<IDWriteFontCollection1>& out_col
 ) {
     ComPtr<IDWriteFontSetBuilder1> builder;
     if (FAILED(dw5->CreateFontSetBuilder(&builder))) return false;
@@ -341,10 +344,122 @@ bool build_collection_from_font_file(
     ComPtr<IDWriteLocalizedStrings> names;
     if (SUCCEEDED(custom_col->GetFontFamily(0, &fam)) && SUCCEEDED(fam->GetFamilyNames(&names))) {
         std::wstring resolved = pick_localized_font_name(names.Get());
-        if (!resolved.empty()) cfg.family = resolved;
+        if (!resolved.empty()) out_family = resolved;
     }
-    cfg.collection = custom_col;
+    out_col = custom_col;
     return true;
+}
+
+bool load_font_from_memory_bytes(
+    IDWriteFactory* dw,
+    const uint8_t* data,
+    size_t size,
+    bool take_ownership_if_raw,
+    LoadedCustomFont& out
+) {
+    if (!dw || !data || size == 0 || size > 64ull * 1024 * 1024) return false;
+    ComPtr<IDWriteFactory5> dw5;
+    if (FAILED(dw->QueryInterface(IID_PPV_ARGS(&dw5))) || !dw5) return false;
+
+    const void* sfnt_ptr = data;
+    UINT32 sfnt_size = static_cast<UINT32>(size);
+    std::shared_ptr<std::vector<uint8_t>> owned_buf;
+
+    DWRITE_CONTAINER_TYPE ctype = dw5->AnalyzeContainerType(data, sfnt_size);
+    if (ctype == DWRITE_CONTAINER_TYPE_WOFF || ctype == DWRITE_CONTAINER_TYPE_WOFF2) {
+        ComPtr<IDWriteFontFileStream> stream;
+        if (FAILED(dw5->UnpackFontFile(ctype, data, sfnt_size, &stream)) || !stream) {
+            return false;
+        }
+        UINT64 unpacked_size64 = 0;
+        if (FAILED(stream->GetFileSize(&unpacked_size64)) || unpacked_size64 == 0 ||
+            unpacked_size64 > 64ull * 1024 * 1024) {
+            return false;
+        }
+        owned_buf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(unpacked_size64));
+        const void* frag_start = nullptr;
+        void* frag_ctx = nullptr;
+        if (FAILED(stream->ReadFileFragment(&frag_start, 0, unpacked_size64, &frag_ctx)) || !frag_start) {
+            if (frag_ctx) stream->ReleaseFileFragment(frag_ctx);
+            return false;
+        }
+        std::memcpy(owned_buf->data(), frag_start, owned_buf->size());
+        stream->ReleaseFileFragment(frag_ctx);
+        sfnt_ptr = owned_buf->data();
+        sfnt_size = static_cast<UINT32>(owned_buf->size());
+    } else if (take_ownership_if_raw) {
+        owned_buf = std::make_shared<std::vector<uint8_t>>(data, data + size);
+        sfnt_ptr = owned_buf->data();
+        sfnt_size = static_cast<UINT32>(owned_buf->size());
+    }
+
+    auto guard = std::make_shared<InMemoryLoaderGuard>();
+    guard->owned_bytes = std::move(owned_buf);
+    guard->dw5 = dw5;
+    if (FAILED(dw5->CreateInMemoryFontFileLoader(&guard->loader)) || !guard->loader ||
+        FAILED(dw5->RegisterFontFileLoader(guard->loader.Get()))) {
+        return false;
+    }
+
+    ComPtr<IDWriteFontFile> font_file;
+    if (FAILED(guard->loader->CreateInMemoryFontFileReference(dw, sfnt_ptr, sfnt_size, nullptr, &font_file)) ||
+        !font_file) {
+        return false;
+    }
+
+    std::wstring fam;
+    ComPtr<IDWriteFontCollection1> col;
+    if (!build_collection_from_font_file(dw5.Get(), font_file.Get(), fam, col)) {
+        return false;
+    }
+
+    out.family_name = fam;
+    out.lifetime_guard = std::move(guard);
+    out.collection = std::move(col);
+    return true;
+}
+
+bool read_file_bytes_limited(const std::wstring& path, std::vector<uint8_t>& out_bytes, size_t max_bytes) {
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0 || static_cast<uint64_t>(li.QuadPart) > max_bytes) {
+        CloseHandle(hFile);
+        return false;
+    }
+    out_bytes.resize(static_cast<size_t>(li.QuadPart));
+    DWORD total_read = 0;
+    while (total_read < out_bytes.size()) {
+        DWORD chunk = 0;
+        if (!ReadFile(hFile, out_bytes.data() + total_read,
+                      static_cast<DWORD>(out_bytes.size() - total_read), &chunk, nullptr) || chunk == 0) {
+            CloseHandle(hFile);
+            return false;
+        }
+        total_read += chunk;
+    }
+    CloseHandle(hFile);
+    return true;
+}
+
+bool has_woff_extension_or_magic(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.');
+    if (dot != std::wstring::npos) {
+        std::wstring ext = path.substr(dot);
+        if (_wcsicmp(ext.c_str(), L".woff") == 0 || _wcsicmp(ext.c_str(), L".woff2") == 0) {
+            return true;
+        }
+    }
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    uint8_t hdr[4]{};
+    DWORD read_bytes = 0;
+    BOOL ok = ReadFile(hFile, hdr, 4, &read_bytes, nullptr);
+    CloseHandle(hFile);
+    if (!ok || read_bytes < 4) return false;
+    return (hdr[0] == 'w' && hdr[1] == 'O' && hdr[2] == 'F' && (hdr[3] == 'F' || hdr[3] == '2'));
 }
 
 std::string trim_ascii(std::string s) {
@@ -360,24 +475,13 @@ void resolve_single_font(IDWriteFactory* dw, const std::string& token, const std
     if (raw.empty() || _stricmp(raw.c_str(), "builtin") == 0 ||
         _stricmp(raw.c_str(), "builtin:harmony") == 0 ||
         raw == "HarmonyOS (内置)") {
-        ComPtr<IDWriteFactory5> dw5;
-        if (embedded_font_bytes() && embedded_font_size() > 0 &&
-            SUCCEEDED(dw->QueryInterface(IID_PPV_ARGS(&dw5)))) {
-            auto guard = std::make_shared<InMemoryLoaderGuard>();
-            guard->dw5 = dw5;
-            if (SUCCEEDED(dw5->CreateInMemoryFontFileLoader(&guard->loader)) &&
-                SUCCEEDED(dw5->RegisterFontFileLoader(guard->loader.Get()))) {
-                ComPtr<IDWriteFontFile> font_file;
-                if (SUCCEEDED(guard->loader->CreateInMemoryFontFileReference(
-                        dw,
-                        embedded_font_bytes(),
-                        static_cast<UINT32>(embedded_font_size()),
-                        nullptr,
-                        &font_file)) &&
-                    build_collection_from_font_file(dw5.Get(), font_file.Get(), cfg)) {
-                    cfg.mem_loader = std::move(guard);
-                    return;
-                }
+        if (embedded_font_bytes() && embedded_font_size() > 0) {
+            LoadedCustomFont loaded;
+            if (load_font_from_memory_bytes(dw, embedded_font_bytes(), embedded_font_size(), false, loaded)) {
+                if (!loaded.family_name.empty()) cfg.family = loaded.family_name;
+                cfg.collection = loaded.collection;
+                cfg.mem_loader = std::move(loaded.lifetime_guard);
+                return;
             }
         }
         cfg.family = L"Segoe UI";
@@ -389,15 +493,15 @@ void resolve_single_font(IDWriteFactory* dw, const std::string& token, const std
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         ComPtr<IDWriteFactory5> dw5;
         if (FAILED(dw->QueryInterface(IID_PPV_ARGS(&dw5)))) {
-            throw std::runtime_error("IDWriteFactory5 unavailable for custom font file loading");
+            throw std::runtime_error("当前系统不支持 IDWriteFactory5，无法加载自定义字体文件");
         }
-        ComPtr<IDWriteFontFile> font_file;
-        if (FAILED(dw5->CreateFontFileReference(wfont.c_str(), nullptr, &font_file))) {
-            throw std::runtime_error("Failed to open custom font file: " + raw);
+        LoadedCustomFont loaded;
+        if (!load_font_collection_from_file(dw, wfont, loaded)) {
+            throw std::runtime_error("不支持或已损坏的字体文件：" + raw);
         }
-        if (!build_collection_from_font_file(dw5.Get(), font_file.Get(), cfg)) {
-            throw std::runtime_error("Unsupported or invalid font file: " + raw);
-        }
+        if (!loaded.family_name.empty()) cfg.family = loaded.family_name;
+        cfg.collection = loaded.collection;
+        cfg.mem_loader = std::move(loaded.lifetime_guard);
         return;
     }
 
@@ -425,12 +529,12 @@ FontConfig resolve_font_config(IDWriteFactory* dw, const RenderOptions& opts) {
 
     if (tokens.empty()) {
         resolve_single_font(dw, "", cfg.locale, cfg);
-        return cfg;
+    } else {
+        resolve_single_font(dw, tokens[0], cfg.locale, cfg);
     }
 
-    resolve_single_font(dw, tokens[0], cfg.locale, cfg);
-
-    if (tokens.size() > 1) {
+    bool has_builtin_emoji = (embedded_emoji_font_bytes() != nullptr && embedded_emoji_font_size() > 0);
+    if (tokens.size() > 1 || has_builtin_emoji) {
         ComPtr<IDWriteFactory2> dw2;
         ComPtr<IDWriteFontFallbackBuilder> fb_builder;
         if (SUCCEEDED(dw->QueryInterface(IID_PPV_ARGS(&dw2))) &&
@@ -442,6 +546,19 @@ FontConfig resolve_font_config(IDWriteFactory* dw, const RenderOptions& opts) {
                 if (sub.mem_loader) cfg.extra_loaders.push_back(std::move(sub.mem_loader));
                 const wchar_t* fam_ptr = sub.family.c_str();
                 fb_builder->AddMapping(&all_range, 1, &fam_ptr, 1, sub.collection.Get(), nullptr, nullptr, 1.0f);
+            }
+            if (has_builtin_emoji) {
+                LoadedCustomFont emoji_loaded;
+                if (load_font_from_memory_bytes(
+                        dw, embedded_emoji_font_bytes(), embedded_emoji_font_size(), false, emoji_loaded) &&
+                    !emoji_loaded.family_name.empty()) {
+                    if (emoji_loaded.lifetime_guard) {
+                        cfg.extra_loaders.push_back(std::move(emoji_loaded.lifetime_guard));
+                    }
+                    const wchar_t* emoji_fam = emoji_loaded.family_name.c_str();
+                    fb_builder->AddMapping(&all_range, 1, &emoji_fam, 1,
+                                           emoji_loaded.collection.Get(), nullptr, nullptr, 1.0f);
+                }
             }
             ComPtr<IDWriteFontFallback> sys_fb;
             if (SUCCEEDED(dw2->GetSystemFontFallback(&sys_fb)) && sys_fb) {
@@ -476,7 +593,7 @@ ComPtr<IDWriteTextFormat> make_text_format(
         hr = dw->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                                   DWRITE_FONT_STRETCH_NORMAL, size_px, fc.locale.c_str(), &fmt);
     }
-    if (FAILED(hr)) throw std::runtime_error("CreateTextFormat failed");
+    if (FAILED(hr)) throw std::runtime_error("创建文本格式失败 (CreateTextFormat)");
     fmt->SetWordWrapping(wrap);
     if (fc.fallback) {
         ComPtr<IDWriteTextFormat1> fmt1;
@@ -503,7 +620,7 @@ MeasuredLayout make_layout(
     MeasuredLayout res;
     if (FAILED(dw->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), fmt,
                                     max_width, max_height, &res.layout))) {
-        throw std::runtime_error("CreateTextLayout failed");
+        throw std::runtime_error("创建文本布局失败 (CreateTextLayout)");
     }
     DWRITE_TEXT_METRICS tm{};
     if (SUCCEEDED(res.layout->GetMetrics(&tm))) {
@@ -971,19 +1088,19 @@ void ensure_render_factories(
         D2D1_FACTORY_OPTIONS fopts{D2D1_DEBUG_LEVEL_NONE};
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
                                      &fopts, &d2d_factory))) {
-            throw std::runtime_error("D2D1CreateFactory failed");
+            throw std::runtime_error("初始化 Direct2D 工厂失败 (D2D1CreateFactory)");
         }
     }
     if (!dw_factory) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(dw_factory.GetAddressOf())))) {
-            throw std::runtime_error("DWriteCreateFactory failed");
+            throw std::runtime_error("初始化 DirectWrite 工厂失败 (DWriteCreateFactory)");
         }
     }
     if (!wic_factory) {
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&wic_factory)))) {
-            throw std::runtime_error("CoCreateInstance(WIC) failed");
+            throw std::runtime_error("初始化 WIC 图像工厂失败 (CoCreateInstance)");
         }
     }
 }
@@ -1008,14 +1125,15 @@ RenderedBitmap render_prepared(
 
     // ---- PASS 1: Measure parent reply chain (if enabled) + focal tweet ----
     bool show_chain = options.show_replies && !tweet.parent_chain.empty();
-    float parent_av_size = 54.0f;
-    float focal_av_size = show_chain ? 54.0f : kAvatarSize;
-    float parent_col_w = kContentWidth - parent_av_size - kHeaderGap;
-    float author_col_w = kContentWidth - focal_av_size - kHeaderGap;
+    bool show_author = options.show_author;
+    float parent_av_size = show_author ? 54.0f : 0.0f;
+    float focal_av_size = show_author ? (show_chain ? 54.0f : kAvatarSize) : 0.0f;
+    float parent_col_w = show_author ? (kContentWidth - parent_av_size - kHeaderGap) : kContentWidth;
+    float author_col_w = show_author ? (kContentWidth - focal_av_size - kHeaderGap) : kContentWidth;
 
     constexpr float kParentBodyGap = 10.0f;
     constexpr float kParentSpacingBottom = 18.0f;
-    constexpr float kParentActionIconSize = 16.5f;
+    constexpr float kParentActionIconSize = 19.5f;
 
     std::vector<MeasuredParentPost> measured_parents;
     float parents_total_h = 0.0f;
@@ -1032,26 +1150,36 @@ RenderedBitmap render_prepared(
             mp.avatar_dec = &pa.avatar;
             mp.media_decs = &pa.media;
 
-            float pbadge_res = (p.author.badge != BadgeType::None) ? (4.0f + 18.0f) : 0.0f;
-            mp.lay_name = make_layout(dw_factory, utf8_to_utf16(p.author.display_name),
-                                      fmt_pname.Get(), parent_col_w * 0.55f);
+            if (show_author) {
+                float pbadge_res = (p.author.badge != BadgeType::None) ? (4.0f + 18.0f) : 0.0f;
+                mp.lay_name = make_layout(dw_factory, utf8_to_utf16(p.author.display_name),
+                                          fmt_pname.Get(), parent_col_w * 0.55f);
 
-            std::string meta_str = "@" + p.author.username;
-            if (options.show_date) {
+                std::string meta_str = "@" + p.author.username;
+                if (options.show_date) {
+                    std::string sd = options.chinese_ui
+                        ? format_short_date_zh(p.published_at_iso, options.use_utc)
+                        : format_short_date(p.published_at_iso, options.use_utc);
+                    if (!sd.empty()) meta_str += " · " + sd;
+                }
+                float meta_avail = std::max(40.0f, parent_col_w - mp.lay_name.width - pbadge_res - 6.0f);
+                mp.lay_meta = make_layout(dw_factory, utf8_to_utf16(meta_str), fmt_pmeta.Get(), meta_avail);
+                mp.lay_meta.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ellipsis;
+                dw_factory->CreateEllipsisTrimmingSign(fmt_pmeta.Get(), &ellipsis);
+                mp.lay_meta.layout->SetTrimming(&trim, ellipsis.Get());
+
+                mp.byline_h = std::max({24.0f, mp.lay_name.height, mp.lay_meta.height});
+            } else if (options.show_date) {
                 std::string sd = options.chinese_ui
                     ? format_short_date_zh(p.published_at_iso, options.use_utc)
                     : format_short_date(p.published_at_iso, options.use_utc);
-                if (!sd.empty()) meta_str += " · " + sd;
+                if (!sd.empty()) {
+                    mp.lay_meta = make_layout(dw_factory, utf8_to_utf16(sd), fmt_pmeta.Get(), parent_col_w);
+                    mp.byline_h = mp.lay_meta.height;
+                }
             }
-            float meta_avail = std::max(40.0f, parent_col_w - mp.lay_name.width - pbadge_res - 6.0f);
-            mp.lay_meta = make_layout(dw_factory, utf8_to_utf16(meta_str), fmt_pmeta.Get(), meta_avail);
-            mp.lay_meta.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            ComPtr<IDWriteInlineObject> ellipsis;
-            dw_factory->CreateEllipsisTrimmingSign(fmt_pmeta.Get(), &ellipsis);
-            mp.lay_meta.layout->SetTrimming(&trim, ellipsis.Get());
-
-            mp.byline_h = std::max({24.0f, mp.lay_name.height, mp.lay_meta.height});
             float right_h = mp.byline_h;
 
             const std::string& p_body_txt = !p.reply_text.empty() ? p.reply_text : p.text;
@@ -1059,18 +1187,18 @@ RenderedBitmap render_prepared(
             mp.has_body = !mp.body_rich.wide_text.empty();
             if (mp.has_body) {
                 mp.lay_body = make_layout(dw_factory, mp.body_rich.wide_text, fmt_pbody.Get(), parent_col_w);
-                right_h += 4.0f + mp.lay_body.height;
+                right_h += (right_h > 0.0f ? 4.0f : 0.0f) + mp.lay_body.height;
             }
             if (!pa.media.empty()) {
                 mp.media_h = measure_media_grid_height(pa.media, parent_col_w);
-                right_h += kParentBodyGap + mp.media_h;
+                right_h += (right_h > 0.0f ? kParentBodyGap : 0.0f) + mp.media_h;
             }
             mp.quote = measure_quote_block(dw_factory, fc, p.quoted, pa.quote_avatar, parent_col_w);
             if (mp.quote.present) {
-                right_h += kParentBodyGap + mp.quote.total_h;
+                right_h += (right_h > 0.0f ? kParentBodyGap : 0.0f) + mp.quote.total_h;
             }
             if (options.show_metrics) {
-                right_h += kParentBodyGap + 22.0f;
+                right_h += (right_h > 0.0f ? kParentBodyGap : 0.0f) + 24.0f;
             }
 
             mp.right_col_h = right_h;
@@ -1091,25 +1219,30 @@ RenderedBitmap render_prepared(
     auto fmt_handle = make_text_format(dw_factory, fc, handle_pt, DWRITE_FONT_WEIGHT_NORMAL);
     auto fmt_reply_to = make_text_format(dw_factory, fc, 17.0f, DWRITE_FONT_WEIGHT_NORMAL);
     auto fmt_body = make_text_format(dw_factory, fc, body_pt, DWRITE_FONT_WEIGHT_NORMAL);
-    auto fmt_ts = make_text_format(dw_factory, fc, 17.28f, DWRITE_FONT_WEIGHT_NORMAL);
-    auto fmt_views_num = make_text_format(dw_factory, fc, 17.28f, DWRITE_FONT_WEIGHT_EXTRA_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
-    auto fmt_sum_num = make_text_format(dw_factory, fc, 17.28f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
-    auto fmt_sum_lbl = make_text_format(dw_factory, fc, 17.28f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
-    auto fmt_action = make_text_format(dw_factory, fc, 14.4f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto fmt_ts = make_text_format(dw_factory, fc, 19.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    auto fmt_views_num = make_text_format(dw_factory, fc, 19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto fmt_sum_num = make_text_format(dw_factory, fc, 19.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto fmt_sum_lbl = make_text_format(dw_factory, fc, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto fmt_action = make_text_format(dw_factory, fc, 17.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
 
-    auto lay_name = make_layout(dw_factory, utf8_to_utf16(tweet.author.display_name),
-                                fmt_name.Get(), std::max(40.0f, author_col_w - badge_reserve));
-    auto lay_handle = make_layout(dw_factory, utf8_to_utf16("@" + tweet.author.username),
-                                  fmt_handle.Get(), author_col_w);
-
-    float author_block_h = kAuthorPadTop + lay_name.height + kAuthorRowGap + lay_handle.height;
-    float header_h = std::max(focal_av_size, author_block_h);
+    MeasuredLayout lay_name;
+    MeasuredLayout lay_handle;
+    float author_block_h = 0.0f;
+    float header_h = 0.0f;
+    if (show_author) {
+        lay_name = make_layout(dw_factory, utf8_to_utf16(tweet.author.display_name),
+                               fmt_name.Get(), std::max(40.0f, author_col_w - badge_reserve));
+        lay_handle = make_layout(dw_factory, utf8_to_utf16("@" + tweet.author.username),
+                                 fmt_handle.Get(), author_col_w);
+        author_block_h = kAuthorPadTop + lay_name.height + kAuthorRowGap + lay_handle.height;
+        header_h = std::max(focal_av_size, author_block_h);
+    }
 
     // Optional "回复给 @..." / "Replying to @..." line below focal header
     RichTextResult reply_to_rich;
     MeasuredLayout lay_reply_to;
     bool has_reply_to = false;
-    if (show_chain) {
+    if (show_chain && show_author) {
         std::vector<std::string> targets = tweet.reply_to_handles;
         if (targets.empty() && !tweet.parent_chain.empty()) {
             targets.push_back("@" + tweet.parent_chain.back().author.username);
@@ -1130,7 +1263,7 @@ RenderedBitmap render_prepared(
     bool trans_is_google = false;
     std::wstring trans_attr_wide;
     MeasuredLayout lay_trans_attr;
-    constexpr float kGrokIconSize = 15.0f;
+    constexpr float kGrokIconSize = 20.0f;
     constexpr float kGrokIconGap = 5.0f;
     if (has_translation) {
         const auto& tr = *tweet.translation;
@@ -1239,9 +1372,10 @@ RenderedBitmap render_prepared(
     }
 
     // Actions row
+    constexpr float kActionIconSize = 25.0f;
     bool has_actions = options.show_metrics;
     float summary_block_h = (!summary_items.empty()) ? (1.0f + 11.0f + summary_row_h + 11.0f) : 0.0f;
-    float actions_row_h = has_actions ? (summary_block_h + 1.0f + 10.4f + 20.0f + 2.4f) : 0.0f;
+    float actions_row_h = has_actions ? (summary_block_h + 1.0f + 10.4f + kActionIconSize + 2.4f) : 0.0f;
 
     // Accumulate body height
     std::vector<float> body_item_heights;
@@ -1269,8 +1403,9 @@ RenderedBitmap render_prepared(
         body_total_h += body_item_heights[i];
     }
 
+    float body_top_gap = (show_author && !body_item_heights.empty()) ? kBodyTopMargin : 0.0f;
     float card_height = kCardPadTop + parents_total_h + header_h +
-                        (body_item_heights.empty() ? 0.0f : (kBodyTopMargin + body_total_h)) +
+                        body_top_gap + body_total_h +
                         kCardPadBottom;
 
     // Watermark
@@ -1293,7 +1428,7 @@ RenderedBitmap render_prepared(
     ComPtr<IWICBitmap> wic_bmp;
     if (FAILED(wic_factory->CreateBitmap(px_w, px_h, GUID_WICPixelFormat32bppPBGRA,
                                          WICBitmapCacheOnLoad, &wic_bmp))) {
-        throw std::runtime_error("WIC CreateBitmap failed");
+        throw std::runtime_error("创建 WIC 位图失败 (CreateBitmap)");
     }
 
     ComPtr<ID2D1RenderTarget> rt;
@@ -1304,12 +1439,12 @@ RenderedBitmap render_prepared(
         96.0f * static_cast<float>(scale)
     );
     if (FAILED(d2d_factory->CreateWicBitmapRenderTarget(wic_bmp.Get(), &rtp, &rt))) {
-        throw std::runtime_error("CreateWicBitmapRenderTarget failed");
+        throw std::runtime_error("创建 WIC 渲染目标失败 (CreateWicBitmapRenderTarget)");
     }
 
     ComPtr<ID2D1DeviceContext> dc;
     if (FAILED(rt.As(&dc))) {
-        throw std::runtime_error("Failed to query ID2D1DeviceContext");
+        throw std::runtime_error("获取 ID2D1DeviceContext 接口失败");
     }
 
     // Use 2D Y-symmetric grayscale antialiasing so unhinted CJK fonts stay smooth on transparent/solid exports
@@ -1459,53 +1594,59 @@ RenderedBitmap render_prepared(
             D2D1_LINE_JOIN_ROUND, 10.0f
         );
         d2d_factory->CreateStrokeStyle(&ssp, nullptr, 0, &round_stroke);
-        auto fmt_paction = make_text_format(dw_factory, fc, 14.2f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
+        auto fmt_paction = make_text_format(dw_factory, fc, 14.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_NO_WRAP);
 
         // Align parent avatar and focal avatar on exact same left X & diameter (per reference X detail screenshot)
         float line_x = content_x + parent_av_size * 0.5f;
         float pav_x = content_x;
-        float right_x = content_x + parent_av_size + kHeaderGap;
+        float right_x = show_author ? (content_x + parent_av_size + kHeaderGap) : content_x;
 
         for (size_t i = 0; i < measured_parents.size(); ++i) {
             const auto& mp = measured_parents[i];
             const auto& pb = parent_bmps[i];
             const auto& pt = *mp.src;
 
-            float pav_y = p_cur_y;
-            float next_av_y = (i + 1 < measured_parents.size())
-                ? (p_cur_y + mp.block_h)
-                : focal_avatar_y;
+            if (show_author) {
+                float pav_y = p_cur_y;
+                float next_av_y = (i + 1 < measured_parents.size())
+                    ? (p_cur_y + mp.block_h)
+                    : focal_avatar_y;
 
-            // Thread connector line
-            float line_top = pav_y + parent_av_size + 4.0f;
-            float line_bot = next_av_y - 4.0f;
-            if (line_bot > line_top) {
-                dc->DrawLine({line_x, line_top}, {line_x, line_bot}, br_line_border.Get(), 2.0f);
+                // Thread connector line
+                float line_top = pav_y + parent_av_size + 4.0f;
+                float line_bot = next_av_y - 4.0f;
+                if (line_bot > line_top) {
+                    dc->DrawLine({line_x, line_top}, {line_x, line_bot}, br_line_border.Get(), 2.0f);
+                }
+
+                // Parent avatar
+                draw_avatar_circle(dc.Get(), d2d_factory, dw_factory, fc,
+                                   pb.avatar.Get(), mp.avatar_dec->width, mp.avatar_dec->height,
+                                   pt.author.display_name, pav_x, pav_y, parent_av_size, false);
+
+                // Parent byline: Name [Badge] @handle · Date
+                float bx = right_x;
+                dc->DrawTextLayout({bx, p_cur_y + (mp.byline_h - mp.lay_name.height) * 0.5f},
+                                   mp.lay_name.layout.Get(), br_text.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                bx += mp.lay_name.width + 4.0f;
+                if (pt.author.badge != BadgeType::None) {
+                    draw_badge_main(dc.Get(), d2d_factory, pt.author.badge,
+                                    bx, p_cur_y + (mp.byline_h - 18.0f) * 0.5f, 18.0f);
+                    bx += 18.0f + 5.0f;
+                }
+                dc->DrawTextLayout({bx, p_cur_y + (mp.byline_h - mp.lay_meta.height) * 0.5f},
+                                   mp.lay_meta.layout.Get(), br_muted.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            } else if (mp.lay_meta.layout) {
+                dc->DrawTextLayout({right_x, p_cur_y},
+                                   mp.lay_meta.layout.Get(), br_muted.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
-
-            // Parent avatar
-            draw_avatar_circle(dc.Get(), d2d_factory, dw_factory, fc,
-                               pb.avatar.Get(), mp.avatar_dec->width, mp.avatar_dec->height,
-                               pt.author.display_name, pav_x, pav_y, parent_av_size, false);
-
-            // Parent byline: Name [Badge] @handle · Date
-            float bx = right_x;
-            dc->DrawTextLayout({bx, p_cur_y + (mp.byline_h - mp.lay_name.height) * 0.5f},
-                               mp.lay_name.layout.Get(), br_text.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            bx += mp.lay_name.width + 4.0f;
-            if (pt.author.badge != BadgeType::None) {
-                draw_badge_main(dc.Get(), d2d_factory, pt.author.badge,
-                                bx, p_cur_y + (mp.byline_h - 18.0f) * 0.5f, 18.0f);
-                bx += 18.0f + 5.0f;
-            }
-            dc->DrawTextLayout({bx, p_cur_y + (mp.byline_h - mp.lay_meta.height) * 0.5f},
-                               mp.lay_meta.layout.Get(), br_muted.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 
             float ry = p_cur_y + mp.byline_h;
             if (mp.has_body) {
-                ry += 4.0f;
+                if (ry > p_cur_y) ry += 4.0f;
                 for (const auto& r : mp.body_rich.entity_ranges) {
                     mp.lay_body.layout->SetDrawingEffect(br_blue.Get(), r);
                 }
@@ -1515,7 +1656,7 @@ RenderedBitmap render_prepared(
             }
 
             if (!mp.media_decs->empty()) {
-                ry += kParentBodyGap;
+                if (ry > p_cur_y) ry += kParentBodyGap;
                 draw_media_grid(dc.Get(), d2d_factory, *mp.media_decs, pb.media, pt.media,
                                 br_soft.Get(), br_line_border.Get(), br_blue.Get(),
                                 right_x, ry, parent_col_w, mp.media_h);
@@ -1523,7 +1664,7 @@ RenderedBitmap render_prepared(
             }
 
             if (mp.quote.present && pt.quoted.has_value()) {
-                ry += kParentBodyGap;
+                if (ry > p_cur_y) ry += kParentBodyGap;
                 draw_quote_block(dc.Get(), d2d_factory, dw_factory, fc, *pt.quoted, mp.quote,
                                  pb.quote_avatar.Get(), br_line_border.Get(), br_text.Get(), br_muted.Get(),
                                  right_x, ry, parent_col_w);
@@ -1531,7 +1672,7 @@ RenderedBitmap render_prepared(
             }
 
             if (options.show_metrics) {
-                ry += kParentBodyGap;
+                if (ry > p_cur_y) ry += kParentBodyGap;
                 const char* p_icons[6] = {
                     kReplyIconPath, kRepostIconPath, kLikeIconPath,
                     kViewsIconPath, kBookmarkIconPath, kShareIconPath
@@ -1557,20 +1698,24 @@ RenderedBitmap render_prepared(
                     dc->GetTransform(&old_tx);
                     float is = kParentActionIconSize / 24.0f;
                     dc->SetTransform(D2D1::Matrix3x2F::Scale(is, is) *
-                                     D2D1::Matrix3x2F::Translation(ax, ry + 2.5f) * old_tx);
+                                     D2D1::Matrix3x2F::Translation(ax, ry + (24.0f - kParentActionIconSize) * 0.5f) * old_tx);
                     auto ig = parse_svg_path(d2d_factory, p_icons[k], D2D1_FILL_MODE_WINDING);
-                    dc->DrawGeometry(ig.Get(), br_action.Get(), 2.0f, round_stroke.Get());
+                    dc->DrawGeometry(ig.Get(), br_action.Get(), 1.9f, round_stroke.Get());
                     dc->SetTransform(old_tx);
 
                     if (k < 5 && !p_counts[k].empty()) {
                         auto cl = make_layout(dw_factory, utf8_to_utf16(p_counts[k]), fmt_paction.Get(), 110.0f);
-                        dc->DrawTextLayout({ax + kParentActionIconSize + 4.5f, ry + (22.0f - cl.height) * 0.5f},
+                        dc->DrawTextLayout({ax + kParentActionIconSize + 4.5f, ry + (24.0f - cl.height) * 0.5f},
                                            cl.layout.Get(), br_action.Get(),
                                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
                 }
             }
 
+            if (!show_author) {
+                float sep_y = p_cur_y + mp.block_h - kParentSpacingBottom * 0.5f;
+                dc->DrawLine({content_x, sep_y}, {content_x + kContentWidth, sep_y}, br_rule.Get(), 1.0f);
+            }
             p_cur_y += mp.block_h;
         }
     }
@@ -1578,29 +1723,31 @@ RenderedBitmap render_prepared(
     float header_y = focal_header_y;
 
     // Header: avatar + name + badge + @handle
-    float avatar_y = focal_avatar_y;
-    draw_avatar_circle(dc.Get(), d2d_factory, dw_factory, fc,
-                       main_avatar_bmp.Get(), main_avatar_dec.width, main_avatar_dec.height,
-                       tweet.author.display_name, content_x, avatar_y, focal_av_size, false);
+    if (show_author) {
+        float avatar_y = focal_avatar_y;
+        draw_avatar_circle(dc.Get(), d2d_factory, dw_factory, fc,
+                           main_avatar_bmp.Get(), main_avatar_dec.width, main_avatar_dec.height,
+                           tweet.author.display_name, content_x, avatar_y, focal_av_size, false);
 
-    float author_x = content_x + focal_av_size + kHeaderGap;
-    float author_y = header_y + (header_h - author_block_h) * 0.5f + kAuthorPadTop;
+        float author_x = content_x + focal_av_size + kHeaderGap;
+        float author_y = header_y + (header_h - author_block_h) * 0.5f + kAuthorPadTop;
 
-    dc->DrawTextLayout({author_x, author_y}, lay_name.layout.Get(), br_text.Get(),
-                       D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        dc->DrawTextLayout({author_x, author_y}, lay_name.layout.Get(), br_text.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 
-    if (tweet.author.badge != BadgeType::None) {
-        float bx = author_x + std::min(lay_name.width, author_col_w - badge_reserve) + kIdentityGap;
-        float by = author_y + (lay_name.height - focal_badge_sz) * 0.5f;
-        draw_badge_main(dc.Get(), d2d_factory, tweet.author.badge, bx, by, focal_badge_sz);
+        if (tweet.author.badge != BadgeType::None) {
+            float bx = author_x + std::min(lay_name.width, author_col_w - badge_reserve) + kIdentityGap;
+            float by = author_y + (lay_name.height - focal_badge_sz) * 0.5f;
+            draw_badge_main(dc.Get(), d2d_factory, tweet.author.badge, bx, by, focal_badge_sz);
+        }
+
+        dc->DrawTextLayout({author_x, author_y + lay_name.height + kAuthorRowGap},
+                           lay_handle.layout.Get(), br_muted.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
 
-    dc->DrawTextLayout({author_x, author_y + lay_name.height + kAuthorRowGap},
-                       lay_handle.layout.Get(), br_muted.Get(),
-                       D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-
     // Body items
-    float cur_y = header_y + header_h + kBodyTopMargin;
+    float cur_y = header_y + header_h + body_top_gap;
 
     if (has_reply_to) {
         for (const auto& range : reply_to_rich.entity_ranges) {
@@ -1728,17 +1875,17 @@ RenderedBitmap render_prepared(
         };
 
         const float inset_x = 12.0f;
-        const float count_gap = 5.44f;
+        const float count_gap = 5.0f;
         const float max_cnt_w = 104.0f;
         std::vector<MeasuredLayout> cnt_lays(4);
         float group_w[5]{};
         float total_group_w = 0.0f;
         for (int i = 0; i < 4; ++i) {
             cnt_lays[i] = make_layout(dw_factory, utf8_to_utf16(counts[i]), fmt_action.Get(), max_cnt_w);
-            group_w[i] = 20.0f + count_gap + cnt_lays[i].width;
+            group_w[i] = kActionIconSize + count_gap + cnt_lays[i].width;
             total_group_w += group_w[i];
         }
-        group_w[4] = 20.0f;
+        group_w[4] = kActionIconSize;
         total_group_w += group_w[4];
 
         float usable_w = kContentWidth - inset_x * 2.0f;
@@ -1748,16 +1895,16 @@ RenderedBitmap render_prepared(
         for (int i = 0; i < 5; ++i) {
             D2D1_MATRIX_3X2_F old_tx;
             dc->GetTransform(&old_tx);
-            float is = 20.0f / 24.0f;
+            float is = kActionIconSize / 24.0f;
             dc->SetTransform(D2D1::Matrix3x2F::Scale(is, is) *
                              D2D1::Matrix3x2F::Translation(ix, icon_y) * old_tx);
             auto icon_geom = parse_svg_path(d2d_factory, icon_paths[i], D2D1_FILL_MODE_WINDING);
-            dc->DrawGeometry(icon_geom.Get(), br_action.Get(), 2.0f, round_stroke.Get());
+            dc->DrawGeometry(icon_geom.Get(), br_action.Get(), 1.85f, round_stroke.Get());
             dc->SetTransform(old_tx);
 
             if (i < 4) {
-                float cy = icon_y + (20.0f - cnt_lays[i].height) * 0.5f;
-                dc->DrawTextLayout({ix + 20.0f + count_gap, cy}, cnt_lays[i].layout.Get(), br_action.Get(),
+                float cy = icon_y + (kActionIconSize - cnt_lays[i].height) * 0.5f;
+                dc->DrawTextLayout({ix + kActionIconSize + count_gap, cy}, cnt_lays[i].layout.Get(), br_action.Get(),
                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
             ix += group_w[i] + item_gap;
@@ -1781,13 +1928,39 @@ RenderedBitmap render_prepared(
 
     HRESULT hr_end = dc->EndDraw();
     if (FAILED(hr_end)) {
-        throw std::runtime_error("ID2D1DeviceContext::EndDraw failed");
+        throw std::runtime_error("提交渲染绘制失败 (EndDraw)");
     }
 
     return RenderedBitmap{wic_bmp, px_w, px_h, frame_w, frame_h};
 }
 
 } // namespace
+
+bool load_font_collection_from_file(
+    IDWriteFactory* dw_factory,
+    const std::wstring& file_path,
+    LoadedCustomFont& out
+) {
+    out = LoadedCustomFont{};
+    if (!dw_factory || file_path.empty()) return false;
+
+    ComPtr<IDWriteFactory5> dw5;
+    if (FAILED(dw_factory->QueryInterface(IID_PPV_ARGS(&dw5))) || !dw5) return false;
+
+    if (has_woff_extension_or_magic(file_path)) {
+        std::vector<uint8_t> raw_bytes;
+        if (!read_file_bytes_limited(file_path, raw_bytes, 64ull * 1024 * 1024)) {
+            return false;
+        }
+        return load_font_from_memory_bytes(dw_factory, raw_bytes.data(), raw_bytes.size(), true, out);
+    }
+
+    ComPtr<IDWriteFontFile> font_file;
+    if (FAILED(dw5->CreateFontFileReference(file_path.c_str(), nullptr, &font_file)) || !font_file) {
+        return false;
+    }
+    return build_collection_from_font_file(dw5.Get(), font_file.Get(), out.family_name, out.collection);
+}
 
 struct RenderSession::Impl {
     ComPtr<ID2D1Factory1> d2d_factory;
@@ -1819,6 +1992,11 @@ void RenderSession::prepare(const TweetData& tweet) {
     impl_->prepared = true;
 }
 
+void RenderSession::set_translation(const std::optional<TweetTranslation>& translation) {
+    if (!impl_->prepared) return;
+    impl_->tweet.translation = translation;
+}
+
 void RenderSession::clear() {
     impl_->prepared = false;
     impl_->tweet = TweetData{};
@@ -1831,7 +2009,7 @@ bool RenderSession::has_tweet() const {
 
 RenderedBitmap RenderSession::render(const RenderOptions& options) const {
     if (!impl_->prepared) {
-        throw std::runtime_error("RenderSession has no prepared tweet");
+        throw std::runtime_error("渲染会话尚未准备推文数据");
     }
     impl_->ensure_factories();
     if (!impl_->has_font_cache ||
@@ -1905,21 +2083,21 @@ bool format_requires_opaque_rgb(ImageFormat fmt) {
 ComPtr<IWICBitmap> flatten_wic_to_opaque_bgr24(IWICImagingFactory* wic_factory, IWICBitmap* src) {
     UINT w = 0, h = 0;
     if (FAILED(src->GetSize(&w, &h)) || w == 0 || h == 0) {
-        throw std::runtime_error("Invalid IWICBitmap dimensions");
+        throw std::runtime_error("无效的 WIC 位图尺寸");
     }
 
     ComPtr<IWICFormatConverter> pbgra_conv;
     if (FAILED(wic_factory->CreateFormatConverter(&pbgra_conv)) ||
         FAILED(pbgra_conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                       nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        throw std::runtime_error("WIC PBGRA conversion failed");
+        throw std::runtime_error("WIC PBGRA 格式转换失败");
     }
 
     UINT src_stride = w * 4;
     std::vector<uint8_t> pbgra(static_cast<size_t>(src_stride) * h);
     WICRect rc{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
     if (FAILED(pbgra_conv->CopyPixels(&rc, src_stride, static_cast<UINT>(pbgra.size()), pbgra.data()))) {
-        throw std::runtime_error("WIC CopyPixels failed");
+        throw std::runtime_error("WIC 复制像素数据失败");
     }
 
     UINT dst_stride = w * 3;
@@ -1939,7 +2117,7 @@ ComPtr<IWICBitmap> flatten_wic_to_opaque_bgr24(IWICImagingFactory* wic_factory, 
     ComPtr<IWICBitmap> out;
     if (FAILED(wic_factory->CreateBitmapFromMemory(
             w, h, GUID_WICPixelFormat24bppBGR, dst_stride, static_cast<UINT>(bgr.size()), bgr.data(), &out))) {
-        throw std::runtime_error("WIC CreateBitmapFromMemory(BGR24) failed");
+        throw std::runtime_error("WIC 从内存创建 BGR24 位图失败");
     }
     return out;
 }
@@ -1958,16 +2136,16 @@ bool is_image_format_supported(ImageFormat format) {
 }
 
 std::vector<uint8_t> encode_wic_bitmap(IWICBitmap* wic_bmp, ImageFormat format) {
-    if (!wic_bmp) throw std::invalid_argument("Null IWICBitmap");
+    if (!wic_bmp) throw std::invalid_argument("空 WIC 位图对象");
     UINT px_w = 0, px_h = 0;
     if (FAILED(wic_bmp->GetSize(&px_w, &px_h))) {
-        throw std::runtime_error("IWICBitmap::GetSize failed");
+        throw std::runtime_error("获取 WIC 位图尺寸失败");
     }
 
     ComPtr<IWICImagingFactory> wic_factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&wic_factory)))) {
-        throw std::runtime_error("CoCreateInstance(WIC) failed");
+        throw std::runtime_error("初始化 WIC 图像工厂失败");
     }
 
     ComPtr<IWICBitmap> source_bmp = format_requires_opaque_rgb(format)
@@ -1976,21 +2154,21 @@ std::vector<uint8_t> encode_wic_bitmap(IWICBitmap* wic_bmp, ImageFormat format) 
 
     ComPtr<IStream> mem_stream;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream))) {
-        throw std::runtime_error("CreateStreamOnHGlobal failed");
+        throw std::runtime_error("创建内存流失败 (CreateStreamOnHGlobal)");
     }
 
     ComPtr<IWICBitmapEncoder> encoder;
     if (FAILED(wic_factory->CreateEncoder(container_guid_for_format(format), nullptr, &encoder))) {
-        throw std::runtime_error("WIC CreateEncoder failed for requested image format");
+        throw std::runtime_error("当前系统缺少所选图片格式的 WIC 编码器");
     }
     if (FAILED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) {
-        throw std::runtime_error("WIC encoder Initialize failed");
+        throw std::runtime_error("初始化 WIC 编码器失败");
     }
 
     ComPtr<IWICBitmapFrameEncode> frame_enc;
     ComPtr<IPropertyBag2> props;
     if (FAILED(encoder->CreateNewFrame(&frame_enc, &props))) {
-        throw std::runtime_error("WIC CreateNewFrame failed");
+        throw std::runtime_error("创建 WIC 图像帧失败");
     }
     if (format == ImageFormat::Jpeg && props) {
         PROPBAG2 option{};
@@ -2001,31 +2179,31 @@ std::vector<uint8_t> encode_wic_bitmap(IWICBitmap* wic_bmp, ImageFormat format) 
         props->Write(1, &option, &val);
     }
     if (FAILED(frame_enc->Initialize(props.Get()))) {
-        throw std::runtime_error("WIC frame Initialize failed");
+        throw std::runtime_error("初始化 WIC 图像帧失败");
     }
     if (FAILED(frame_enc->SetSize(px_w, px_h))) {
-        throw std::runtime_error("WIC frame SetSize failed");
+        throw std::runtime_error("设置 WIC 图像尺寸失败");
     }
     WICPixelFormatGUID pf = format_requires_opaque_rgb(format)
         ? GUID_WICPixelFormat24bppBGR
         : GUID_WICPixelFormat32bppBGRA;
     if (FAILED(frame_enc->SetPixelFormat(&pf))) {
-        throw std::runtime_error("WIC frame SetPixelFormat failed");
+        throw std::runtime_error("设置 WIC 像素格式失败");
     }
     if (FAILED(frame_enc->WriteSource(source_bmp.Get(), nullptr))) {
-        throw std::runtime_error("WIC frame WriteSource failed");
+        throw std::runtime_error("写入 WIC 图像像素数据失败");
     }
     if (FAILED(frame_enc->Commit()) || FAILED(encoder->Commit())) {
-        throw std::runtime_error("WIC image commit failed");
+        throw std::runtime_error("提交 WIC 图像编码失败");
     }
 
     HGLOBAL hglobal = nullptr;
     if (FAILED(GetHGlobalFromStream(mem_stream.Get(), &hglobal)) || !hglobal) {
-        throw std::runtime_error("GetHGlobalFromStream failed");
+        throw std::runtime_error("获取图像内存句柄失败 (GetHGlobalFromStream)");
     }
     SIZE_T out_size = GlobalSize(hglobal);
     const void* ptr = GlobalLock(hglobal);
-    if (!ptr) throw std::runtime_error("GlobalLock failed");
+    if (!ptr) throw std::runtime_error("锁定图像内存句柄失败 (GlobalLock)");
     std::vector<uint8_t> out(static_cast<const uint8_t*>(ptr),
                              static_cast<const uint8_t*>(ptr) + out_size);
     GlobalUnlock(hglobal);
@@ -2060,13 +2238,13 @@ void save_wic_bitmap_to_file(
     HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Failed to open output file for writing: " + output_path_utf8);
+        throw std::runtime_error("无法打开输出文件进行写入：" + output_path_utf8);
     }
     DWORD written = 0;
     BOOL ok = WriteFile(hFile, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     CloseHandle(hFile);
     if (!ok || written != bytes.size()) {
-        throw std::runtime_error("Failed while writing image file: " + output_path_utf8);
+        throw std::runtime_error("写入图片文件失败：" + output_path_utf8);
     }
 }
 
